@@ -18,7 +18,7 @@ import { SettingsTab } from './pages/SettingsTab';
 import { AnalysisTab } from './pages/AnalysisTab';
 import { AssetsTab } from './pages/AssetsTab';
 import { HomeTab } from './pages/HomeTab';
-import { getLocalToday, getLocalMonth, addMonths, getDayOfWeek, safeNum } from './utils';
+import { getLocalToday, getLocalMonth, addMonths, getDayOfWeek, safeNum, maskAmt, fetchLiveExchangeRates, normalizeHoldings, applyStockTradeToHoldings, revertStockTradeFromHoldings } from './utils';
 
 function App() {
     const [sdkReady, setSdkReady] = useState(false);
@@ -60,6 +60,7 @@ function App() {
     
     const [isAdvanceSplit, setIsAdvanceSplit] = useState(false);
     const [splitData, setSplitData] = useState({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
+    const [stockForm, setStockForm] = useState({ enabled: false, symbol: '', shares: '' });
     const [installment, setInstallment] = useState({ enabled:false, periods:3 });
     const [settleToAccount, setSettleToAccount] = useState('');
     const [settleDate, setSettleDate] = useState(getLocalToday());
@@ -74,6 +75,15 @@ function App() {
     const [accountDetailMonth, setAccountDetailMonth] = useState(getLocalMonth());
     const [isReconcileMode, setIsReconcileMode] = useState(false);
     const [isImporting, setIsImporting] = useState(false);
+    const [isPrivacyMode, setIsPrivacyMode] = useState(() => localStorage.getItem('my_ledger_privacy_mode') === 'true');
+
+    const togglePrivacyMode = () => {
+        setIsPrivacyMode(prev => {
+            const next = !prev;
+            localStorage.setItem('my_ledger_privacy_mode', String(next));
+            return next;
+        });
+    };
 
     const fileInputRef = useRef(null);
     const fbRef = useRef(null);
@@ -89,7 +99,7 @@ function App() {
         const cleanData = JSON.parse(JSON.stringify(data));
         
         if (id) {
-            await fbRef.current.updateDoc(fbRef.current.doc(ref, col, id), cleanData);
+            await fbRef.current.setDoc(fbRef.current.doc(ref, col, id), cleanData, { merge: true });
         } else {
             await fbRef.current.addDoc(fbRef.current.collection(ref, col), { 
                 ...cleanData, 
@@ -182,10 +192,13 @@ function App() {
         fbRef.current.setPersistence(authRef.current, fbRef.current.browserLocalPersistence)
             .then(() => {
                 unsubAuth = fbRef.current.onAuthStateChanged(authRef.current, async (u) => {
-                    if (u) setUser(u);
+                    if (u) {
+                        setError(null);
+                        setUser(u);
+                    }
                     else {
                         try { await fbRef.current.signInAnonymously(authRef.current); }
-                        catch (e) { setError({ title:"登入失敗", message: "請檢查網域授權" }); setLoading(false); }
+                        catch (e) { setError({ title:"登入失敗", message: e?.message || "請檢查網域授權" }); setLoading(false); }
                     }
                 });
             })
@@ -195,13 +208,21 @@ function App() {
     }, [sdkReady]);
 
     const handleGoogleLogin = async () => { 
-        try { await fbRef.current.signInWithPopup(authRef.current, new fbRef.current.GoogleAuthProvider()); } 
+        try {
+            setError(null);
+            await fbRef.current.signInWithPopup(authRef.current, new fbRef.current.GoogleAuthProvider());
+        } 
         catch(e) { setError({title:"登入錯誤", message:e.message}); } 
     };
 
     useEffect(() => {
         if (!user || !sdkReady) return;
         const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+        let latestAccounts = [];
+        let latestRecurring = [];
+        let accountsLoaded = false;
+        let recurringLoaded = false;
+        let isCheckingRecurring = false;
         
         const checkAutoPay = async (accs) => {
             const m = getLocalMonth();
@@ -222,50 +243,59 @@ function App() {
             if (hasUpd) await batch.commit();
         };
 
-        const checkRecurring = async (recs) => {
-            const m = getLocalMonth();
-            const todayStr = getLocalToday();
-            const todayDateObj = new Date();
-            const currentDay = todayDateObj.getDate();
-            const currentMonth = todayDateObj.getMonth() + 1;
-            
-            const batch = fbRef.current.writeBatch(dbRef.current);
-            let hasUpd = false;
-            
-            recs.forEach(r => {
-                if (r.startDate && todayStr < r.startDate) return;
-                if (r.endDate && todayStr > r.endDate) return;
+        const checkRecurring = async (recs, accs) => {
+            if (isCheckingRecurring) return;
+            isCheckingRecurring = true;
+            try {
+                const m = getLocalMonth();
+                const todayStr = getLocalToday();
+                const todayDateObj = new Date();
+                const currentDay = todayDateObj.getDate();
+                const currentMonth = todayDateObj.getMonth() + 1;
+                const fallbackAccountId = accs.find(a => !a.isArchived)?.id || accs[0]?.id || '';
+                
+                const batch = fbRef.current.writeBatch(dbRef.current);
+                let hasUpd = false;
+                
+                recs.forEach(r => {
+                    if (r.startDate && todayStr < r.startDate) return;
+                    if (r.endDate && todayStr > r.endDate) return;
 
-                let shouldRun = false;
-                const freq = r.frequency || 'monthly'; 
+                    let shouldRun = false;
+                    const freq = r.frequency || 'monthly'; 
 
-                if (freq === 'monthly') {
-                    if (currentDay >= r.day) shouldRun = true;
-                } else if (freq === 'yearly') {
-                    if (currentMonth === parseInt(r.month) && currentDay >= r.day) shouldRun = true;
-                }
+                    if (freq === 'monthly') {
+                        if (currentDay >= parseInt(r.day)) shouldRun = true;
+                    } else if (freq === 'yearly') {
+                        if (currentMonth === parseInt(r.month) && currentDay >= parseInt(r.day)) shouldRun = true;
+                    }
 
-                if (shouldRun && r.lastCreatedMonth !== m) {
-                    const newTx = {
-                        type: r.type,
-                        amount: r.amount,
-                        accountId: r.accountId || (accounts[0] ? accounts[0].id : ''), 
-                        toAccountId: r.toAccountId || '', 
-                        category: r.type === 'transfer' ? '轉帳' : (r.category || '固定收支'),
-                        subCategory: r.subCategory || '',
-                        date: getLocalToday(),
-                        note: `[固定] ${r.name}`,
-                        bookId: 'main',
-                        createdAt: new Date().toISOString()
-                    };
-                    
-                    const customTxRef = fbRef.current.doc(fbRef.current.collection(userRef, 'transactions'), `rec_${r.id}_${m}`);
-                    batch.set(customTxRef, newTx);
-                    batch.update(fbRef.current.doc(userRef, 'recurring', r.id), { lastCreatedMonth: m });
-                    hasUpd = true;
-                }
-            });
-            if(hasUpd) await batch.commit();
+                    if (shouldRun && r.lastCreatedMonth !== m) {
+                        const targetAccId = r.accountId || fallbackAccountId;
+                        if (!targetAccId) return;
+                        const newTx = {
+                            type: r.type,
+                            amount: r.amount,
+                            accountId: targetAccId, 
+                            toAccountId: r.toAccountId || '', 
+                            category: r.type === 'transfer' ? '轉帳' : (r.category || '固定收支'),
+                            subCategory: r.subCategory || '',
+                            date: getLocalToday(),
+                            note: `[固定] ${r.name}`,
+                            bookId: 'main',
+                            createdAt: new Date().toISOString()
+                        };
+                        
+                        const customTxRef = fbRef.current.doc(fbRef.current.collection(userRef, 'transactions'), `rec_${r.id}_${m}`);
+                        batch.set(customTxRef, newTx);
+                        batch.update(fbRef.current.doc(userRef, 'recurring', r.id), { lastCreatedMonth: m });
+                        hasUpd = true;
+                    }
+                });
+                if(hasUpd) await batch.commit();
+            } finally {
+                isCheckingRecurring = false;
+            }
         };
 
         const unsubs = [
@@ -283,8 +313,11 @@ function App() {
             }),
             fbRef.current.onSnapshot(fbRef.current.collection(userRef, 'accounts'), s => { 
                 const a = s.docs.map(d=>({id:d.id,...d.data()})).sort((a, b) => (a.order || 0) - (b.order || 0)); 
+                latestAccounts = a;
+                accountsLoaded = true;
                 setAccounts(a); 
                 checkAutoPay(a); 
+                if (recurringLoaded) checkRecurring(latestRecurring, latestAccounts);
             }),
             fbRef.current.onSnapshot(fbRef.current.doc(userRef, 'settings', 'config'), d => { 
                 if(d.exists()) { 
@@ -294,15 +327,17 @@ function App() {
                 } 
             }),
             fbRef.current.onSnapshot(fbRef.current.doc(userRef, 'settings', 'rates'), d => { 
-                if(d.exists()) setExchangeRates(d.data()); 
+                if(d.exists()) setExchangeRates(prev => ({ ...prev, ...d.data() })); 
             }),
             fbRef.current.onSnapshot(fbRef.current.doc(userRef, 'settings', 'retirement'), d => { 
                 if(d.exists()) setRetirement(d.data()); 
             }),
             fbRef.current.onSnapshot(fbRef.current.collection(userRef, 'recurring'), s => {
                 const r = s.docs.map(d=>({id:d.id,...d.data()}));
+                latestRecurring = r;
+                recurringLoaded = true;
                 setRecurring(r);
-                checkRecurring(r);
+                if (accountsLoaded) checkRecurring(latestRecurring, latestAccounts);
             }),
             fbRef.current.onSnapshot(fbRef.current.collection(userRef, 'books'), s => {
                 setBooks([{id:'main',name:'日常帳本',currency:'TWD'},...s.docs.map(d=>({id:d.id,...d.data()}))]);
@@ -312,29 +347,33 @@ function App() {
         return () => unsubs.forEach(u => u());
     }, [user, sdkReady]);
     
-    const autoFetchRates = async () => {
-        try {
-            const res = await fetch('https://script.google.com/macros/s/AKfycbxWOtO6F00m_OAu0zc1hzQn4F2BieA1ZXAF7Bv_8i5L5KfeN9kV07C_6JFH9DuJ_M4/exec');
-            const data = await res.json();
-            if (!data.error) {
-                const newRates = { ...exchangeRates };
-                let hasUpdate = false;
+    useEffect(() => {
+        if (!user || !sdkReady) return;
+        let isCancelled = false;
+        const autoFetchRates = async () => {
+            try {
+                const { rates } = await fetchLiveExchangeRates();
+                if (isCancelled) return;
+                const fetchedRates = {};
                 CURRENCIES.forEach(c => {
-                    if (data[c] && data[c] !== newRates[c]) {
-                        newRates[c] = data[c];
-                        hasUpdate = true;
+                    if (c === 'TWD') return;
+                    const val = parseFloat(rates[c]);
+                    if (Number.isFinite(val) && val > 0) {
+                        fetchedRates[c] = val;
                     }
                 });
-                if (hasUpdate && user) {
-                    setExchangeRates(newRates);
-                    fbRef.current.setDoc(fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid, 'settings', 'rates'), newRates, {merge: true});
+                if (Object.keys(fetchedRates).length > 0) {
+                    setExchangeRates(prev => ({ ...prev, ...fetchedRates }));
+                    await fbRef.current.setDoc(
+                        fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid, 'settings', 'rates'),
+                        fetchedRates,
+                        { merge: true }
+                    );
                 }
-            }
-        } catch(e) { console.log("自動更新匯率失敗", e); }
-    };
-
-    useEffect(() => {
-        if (user && sdkReady) autoFetchRates();
+            } catch(e) { console.log("自動更新匯率失敗", e); }
+        };
+        autoFetchRates();
+        return () => { isCancelled = true; };
     }, [user, sdkReady]); 
 
     // 💡 關鍵修復：優先處理分期付款（包含新增與將舊交易修改為分期）
@@ -354,8 +393,28 @@ function App() {
 
         if (txForm.type === 'transfer') {
             if (!txForm.accountId || !txForm.toAccountId) { alert('請選擇轉出與轉入帳戶'); return; }
+            if (!editingTx && stockForm.enabled) {
+                const sym = String(stockForm.symbol || '').trim().toUpperCase();
+                const sh = parseFloat(stockForm.shares);
+                if (!sym) { alert('請輸入或選擇股票代號'); return; }
+                if (!Number.isFinite(sh) || sh <= 0) { alert('請輸入大於 0 的股數'); return; }
+            }
         } else {
             if (!txForm.accountId && !isOffset) { alert('請選擇帳戶'); return; }
+            if (isOffset && !offsetTargetId) { alert('請選擇要抵扣的待收對象'); return; }
+        }
+
+        if (txForm.type === 'income' && isAdvanceSplit) {
+            const principalCheck = parseFloat(splitData.principalAmount);
+            if (!splitData.sourceAccountId) { alert('請選擇本金轉出的投資帳戶'); return; }
+            if (splitData.sourceAccountId === txForm.accountId) { alert('本金轉出的投資帳戶與入帳帳戶不能相同'); return; }
+            if (isNaN(principalCheck) || principalCheck < 0) { alert('請輸入有效的本金金額'); return; }
+            if (!editingTx && stockForm.enabled) {
+                const sym = String(stockForm.symbol || '').trim().toUpperCase();
+                const sh = parseFloat(stockForm.shares);
+                if (!sym) { alert('請選擇賣出的股票標的'); return; }
+                if (!Number.isFinite(sh) || sh <= 0) { alert('請輸入大於 0 的賣出股數'); return; }
+            }
         }
 
         let finalCategory = txForm.category;
@@ -370,11 +429,16 @@ function App() {
         const currentInstallment = { ...installment };
         const currentIsAdvanceSplit = isAdvanceSplit;
         const currentSplitData = { ...splitData };
+        const currentStockForm = { ...stockForm };
+        const currentEditingTx = editingTx;
+        const currentIsOffset = isOffset;
+        const currentOffsetTargetId = offsetTargetId;
 
         setModal(null);
         setEditingTx(null);
         setInstallment({ enabled: false, periods: 3 });
         setIsAdvanceSplit(false);
+        setStockForm({ enabled: false, symbol: '', shares: '' });
 
         const base = { 
             ...txForm, 
@@ -402,8 +466,8 @@ function App() {
                 const nowTime = new Date().getTime();
 
                 // 如果是編輯舊交易，先把舊的那一筆刪除，再拆分成 N 筆分期
-                if (editingTx && editingTx.id) {
-                    batch.delete(fbRef.current.doc(userRef, 'transactions', editingTx.id));
+                if (currentEditingTx && currentEditingTx.id) {
+                    batch.delete(fbRef.current.doc(userRef, 'transactions', currentEditingTx.id));
                 }
 
                 for (let i = 0; i < p; i++) {
@@ -423,18 +487,181 @@ function App() {
                 return;
             }
 
-            // 💡 一般「編輯」非分期交易
-            if (editingTx) {
-                const cleanBase = { ...base }; 
-                delete cleanBase.id;
-                await saveData('transactions', cleanBase, editingTx.id);
+            // 💡 投資贖回（本金轉回 + 獲利/虧損自動拆分 + 選填連動扣除股數）
+            if (txForm.type === 'income' && currentIsAdvanceSplit) {
+                const principal = parseFloat(currentSplitData.principalAmount) || 0;
+                const profit = parseFloat((amt - principal).toFixed(2));
+                const sourceAcc = accounts.find(a => a.id === currentSplitData.sourceAccountId);
+                const targetAcc = accounts.find(a => a.id === txForm.accountId);
+                const sourceRate = (sourceAcc && sourceAcc.currency !== 'TWD') ? (exchangeRates[sourceAcc.currency] || 1) : 1;
+                const targetRate = (targetAcc && targetAcc.currency !== 'TWD') ? (exchangeRates[targetAcc.currency] || 1) : 1;
+                const isDiffCurrency = sourceAcc && targetAcc && sourceAcc.currency !== targetAcc.currency;
+
+                const batch = fbRef.current.writeBatch(dbRef.current);
+                const nowTime = Date.now();
+
+                if (currentEditingTx && currentEditingTx.id) {
+                    batch.delete(fbRef.current.doc(userRef, 'transactions', currentEditingTx.id));
+                }
+
+                let stockTradeMeta = null;
+                let autoNoteSuffix = txForm.note;
+                if (!currentEditingTx && currentStockForm.enabled && sourceAcc) {
+                    const sym = String(currentStockForm.symbol || '').trim().toUpperCase();
+                    const sh = parseFloat(currentStockForm.shares) || 0;
+                    if (sym && sh > 0) {
+                        const saleInSource = isDiffCurrency ? parseFloat((amt * (targetRate / sourceRate)).toFixed(2)) : amt;
+                        const costInSource = isDiffCurrency ? parseFloat((principal * (targetRate / sourceRate)).toFixed(2)) : principal;
+                        const { holdings: updatedHoldings, marketValue: updatedMarketValue } = applyStockTradeToHoldings(sourceAcc.holdings || [], {
+                            action: 'sell',
+                            symbol: sym,
+                            shares: sh,
+                            totalAmount: saleInSource,
+                            costAmount: costInSource
+                        });
+                        batch.update(fbRef.current.doc(userRef, 'accounts', sourceAcc.id), {
+                            holdings: updatedHoldings,
+                            marketValue: updatedMarketValue
+                        });
+                        stockTradeMeta = {
+                            action: 'sell',
+                            symbol: sym,
+                            shares: sh,
+                            totalAmount: saleInSource,
+                            costAmount: costInSource,
+                            investAccountId: sourceAcc.id
+                        };
+                        if (!autoNoteSuffix) autoNoteSuffix = `${sym} (${safeNum(sh)}股)`;
+                    }
+                }
+
+                // 本金轉回入帳帳戶（若虧損則實際轉回入帳金額為 amt，差額記為投資帳戶虧損）
+                const transferToTargetAmt = profit >= 0 ? principal : amt;
+                let stockTagAssigned = false;
+                if (transferToTargetAmt > 0) {
+                    const transferOutAmt = isDiffCurrency
+                        ? parseFloat((transferToTargetAmt * (targetRate / sourceRate)).toFixed(2))
+                        : transferToTargetAmt;
+                    const transferTx = {
+                        type: 'transfer',
+                        amount: transferOutAmt,
+                        ...(isDiffCurrency ? { toAmount: transferToTargetAmt } : {}),
+                        category: '轉帳',
+                        subCategory: '',
+                        accountId: currentSplitData.sourceAccountId,
+                        toAccountId: txForm.accountId,
+                        date: txForm.date,
+                        bookId: currentBook.id,
+                        exchangeRate: sourceRate,
+                        note: `投資贖回本金${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
+                        ...(stockTradeMeta ? { stockTrade: stockTradeMeta } : {}),
+                        createdAt: new Date(nowTime).toISOString()
+                    };
+                    if (stockTradeMeta) stockTagAssigned = true;
+                    batch.set(fbRef.current.doc(txCol), transferTx);
+                }
+
+                if (profit > 0) {
+                    const profitTx = JSON.parse(JSON.stringify({
+                        ...base,
+                        type: 'income',
+                        amount: profit,
+                        note: `投資贖回獲利${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
+                        ...(stockTradeMeta && !stockTagAssigned ? { stockTrade: stockTradeMeta } : {}),
+                        createdAt: new Date(nowTime + 200).toISOString()
+                    }));
+                    delete profitTx.id;
+                    batch.set(fbRef.current.doc(txCol), profitTx);
+                } else if (profit < 0) {
+                    const lossInSource = isDiffCurrency
+                        ? parseFloat((Math.abs(profit) * (targetRate / sourceRate)).toFixed(2))
+                        : Math.abs(profit);
+                    const lossTx = JSON.parse(JSON.stringify({
+                        ...base,
+                        type: 'expense',
+                        accountId: currentSplitData.sourceAccountId,
+                        amount: lossInSource,
+                        exchangeRate: sourceRate,
+                        note: `投資贖回虧損${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
+                        ...(stockTradeMeta && !stockTagAssigned ? { stockTrade: stockTradeMeta } : {}),
+                        createdAt: new Date(nowTime + 200).toISOString()
+                    }));
+                    delete lossTx.id;
+                    batch.set(fbRef.current.doc(txCol), lossTx);
+                }
+
+                await batch.commit();
                 return;
             }
 
+            // 💡 一般「編輯」非分期交易
+            if (currentEditingTx) {
+                const cleanBase = { ...base }; 
+                delete cleanBase.id;
+                await saveData('transactions', cleanBase, currentEditingTx.id);
+                return;
+            }
+
+            // 💡 轉帳連動股票買進／賣出（自動加減股數與市值）
+            if (txForm.type === 'transfer' && currentStockForm.enabled) {
+                const sourceAcc = accounts.find(a => a.id === txForm.accountId);
+                const targetAcc = accounts.find(a => a.id === txForm.toAccountId);
+                const isBuyInvest = targetAcc && targetAcc.type === 'invest';
+                const isSellInvest = !isBuyInvest && sourceAcc && sourceAcc.type === 'invest';
+                const investAcc = isBuyInvest ? targetAcc : (isSellInvest ? sourceAcc : null);
+
+                if (investAcc) {
+                    const sym = String(currentStockForm.symbol || '').trim().toUpperCase();
+                    const sh = parseFloat(currentStockForm.shares) || 0;
+                    const action = isBuyInvest ? 'buy' : 'sell';
+                    const isDiffCurrency = sourceAcc && targetAcc && sourceAcc.currency !== targetAcc.currency;
+                    const investAmt = isBuyInvest
+                        ? (isDiffCurrency && parseFloat(txForm.toAmount) > 0 ? parseFloat(txForm.toAmount) : amt)
+                        : amt;
+
+                    const prevHolding = normalizeHoldings(investAcc.holdings || []).find(h => h.symbol === sym);
+                    const { holdings: updatedHoldings, marketValue: updatedMarketValue } = applyStockTradeToHoldings(investAcc.holdings || [], {
+                        action,
+                        symbol: sym,
+                        shares: sh,
+                        totalAmount: investAmt
+                    });
+                    const nextHolding = updatedHoldings.find(h => h.symbol === sym);
+                    const costDelta = action === 'buy'
+                        ? investAmt
+                        : (prevHolding && prevHolding.cost !== null
+                            ? Math.max(0, parseFloat((prevHolding.cost - (nextHolding?.cost || 0)).toFixed(2)))
+                            : investAmt);
+
+                    const batch = fbRef.current.writeBatch(dbRef.current);
+                    const txPayload = JSON.parse(JSON.stringify({
+                        ...base,
+                        note: txForm.note || `${action === 'buy' ? '買進' : '賣出'} ${sym} (${safeNum(sh)}股)`,
+                        stockTrade: {
+                            action,
+                            symbol: sym,
+                            shares: sh,
+                            totalAmount: investAmt,
+                            costAmount: costDelta,
+                            investAccountId: investAcc.id
+                        },
+                        createdAt: new Date().toISOString()
+                    }));
+                    delete txPayload.id;
+                    batch.set(fbRef.current.doc(txCol), txPayload);
+                    batch.update(fbRef.current.doc(userRef, 'accounts', investAcc.id), {
+                        holdings: updatedHoldings,
+                        marketValue: updatedMarketValue
+                    });
+                    await batch.commit();
+                    return;
+                }
+            }
+
             // 💡 抵扣處理
-            if (isOffset && offsetTargetId) {
+            if (currentIsOffset && currentOffsetTargetId) {
                 await saveData('transactions', { ...base, accountId: OFFSET_ACCOUNT_ID, note: `抵扣: ${txForm.note}` }); 
-                await saveData('transactions', { type: 'repayment', amount: amt, accountId: OFFSET_ACCOUNT_ID, relatedTxId: offsetTargetId, date: txForm.date, bookId: currentBook.id, note: `抵扣支出 (${finalCategory})`, createdAt: new Date().toISOString() }); 
+                await saveData('transactions', { type: 'repayment', amount: amt, accountId: OFFSET_ACCOUNT_ID, relatedTxId: currentOffsetTargetId, date: txForm.date, bookId: currentBook.id, note: `抵扣支出 (${finalCategory})`, createdAt: new Date().toISOString() }); 
                 return;
             }
 
@@ -458,8 +685,27 @@ function App() {
         }
     };
 
-    const deleteData = async (col, id) => { 
-        await fbRef.current.deleteDoc(fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid, col, id)); 
+    const deleteData = async (col, id) => {
+        const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+        if (col === 'transactions') {
+            const targetTx = transactions.find(t => t.id === id);
+            if (targetTx?.stockTrade?.investAccountId) {
+                const st = targetTx.stockTrade;
+                const investAcc = accounts.find(a => a.id === st.investAccountId);
+                if (investAcc && window.confirm(`此筆交易有連動持倉（${st.symbol} ${st.action === 'buy' ? '買進' : '賣出'} ${safeNum(st.shares)} 股），是否同步還原帳戶股數？`)) {
+                    const { holdings: revertedHoldings, marketValue: revertedMarketValue } = revertStockTradeFromHoldings(investAcc.holdings || [], st);
+                    const batch = fbRef.current.writeBatch(dbRef.current);
+                    batch.delete(fbRef.current.doc(userRef, col, id));
+                    batch.update(fbRef.current.doc(userRef, 'accounts', investAcc.id), {
+                        holdings: revertedHoldings,
+                        marketValue: revertedMarketValue
+                    });
+                    await batch.commit();
+                    return;
+                }
+            }
+        }
+        await fbRef.current.deleteDoc(fbRef.current.doc(userRef, col, id));
     };
 
     const getCategoryIcon = (catName, type) => {
@@ -605,30 +851,6 @@ function App() {
         setModal(null); 
     };
 
-    const handleVoiceInput = () => {
-        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SpeechRecognition) return alert("您的瀏覽器不支援語音輸入 (請使用 Chrome 或 Safari)");
-        const recognition = new SpeechRecognition();
-        recognition.lang = 'zh-TW'; recognition.interimResults = false; recognition.maxAlternatives = 1;
-        recognition.start();
-        recognition.onresult = (event) => {
-            const transcript = event.results[0][0].transcript;
-            let processedText = transcript.replace(/一/g, '1').replace(/二/g, '2').replace(/三/g, '3').replace(/四/g, '4').replace(/五/g, '5').replace(/六/g, '6').replace(/七/g, '7').replace(/八/g, '8').replace(/九/g, '9').replace(/十/g, '10').replace(/百/g, '00');
-            const amountMatch = processedText.match(/[\d\.]+/); 
-            const amount = amountMatch ? amountMatch[0] : '';
-            let note = transcript.replace(amountMatch ? amountMatch[0] : '', '').replace(/元|塊/g, '').trim();
-            let matchedCategory = txForm.category; let matchedSubCategory = '';
-            const keywordMap = { '飲食': ['吃', '飯', '麵', '餐', '喝', '飲料', '全聯', '7-11', '便當'], '交通': ['車', '油', '捷運', '高鐵', '悠遊卡', '加油'], '購物': ['買', '蝦皮', '衣服', '鞋', '衛生紙'], '娛樂': ['電影', '遊戲', '玩', 'Netflix'], '居住': ['電費', '水費', '房租', '瓦斯'] };
-            if (categories[txForm.type]) {
-                for (const cat of categories[txForm.type]) {
-                    if (note.includes(cat.name) || (keywordMap[cat.name] && keywordMap[cat.name].some(k => note.includes(k)))) { matchedCategory = cat.name; break; }
-                    if (cat.subs) { const sub = cat.subs.find(s => note.includes(s)); if (sub) { matchedCategory = cat.name; matchedSubCategory = sub; break; } }
-                }
-            }
-            setTxForm(prev => ({ ...prev, amount: amount || prev.amount, category: matchedCategory, subCategory: matchedSubCategory, note: note || prev.note }));
-        };
-    };
-
     const handleAccSubmit = async (e) => { 
         e.preventDefault(); if (!accForm.name) return; 
         const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid); 
@@ -650,19 +872,59 @@ function App() {
         _accounts.forEach((acc, index) => batch.update(fbRef.current.doc(userRef, 'accounts', acc.id), { order: index })); 
         await batch.commit(); 
     };
+
+    const handleMoveAccount = async (accId, direction) => {
+        const activeList = accounts.filter(a => !a.isArchived);
+        const archivedList = accounts.filter(a => a.isArchived);
+        const curIdx = activeList.findIndex(a => a.id === accId);
+        const targetIdx = curIdx + direction;
+        if (curIdx === -1 || targetIdx < 0 || targetIdx >= activeList.length) return;
+
+        const reorderedActive = [...activeList];
+        const [moved] = reorderedActive.splice(curIdx, 1);
+        reorderedActive.splice(targetIdx, 0, moved);
+
+        const merged = [...reorderedActive, ...archivedList];
+        setAccounts(merged);
+
+        try {
+            const batch = fbRef.current.writeBatch(dbRef.current);
+            const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+            merged.forEach((acc, index) => batch.update(fbRef.current.doc(userRef, 'accounts', acc.id), { order: index }));
+            await batch.commit();
+        } catch (err) {
+            console.error('更新帳戶排序失敗:', err);
+            alert('更新排序失敗，請稍後再試');
+        }
+    };
     
     const handleUpdateMarketValue = async () => { 
         if (!editTarget) return; 
+        const cleanedHoldings = normalizeHoldings(
+            holdingForm.filter(h => String(h.symbol || '').trim() !== '' || parseFloat(h.qty) > 0 || parseFloat(h.price) > 0 || parseFloat(h.unitPrice) > 0)
+        );
         let finalMarketValue = parseFloat(newMarketValue) || 0;
-        if (holdingForm.length > 0) finalMarketValue = holdingForm.reduce((sum, h) => sum + (parseFloat(h.price)||0), 0);
-        await fbRef.current.updateDoc(fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid, 'accounts', editTarget.id), { marketValue: finalMarketValue, holdings: holdingForm, customRate: null }); 
+        if (cleanedHoldings.length > 0) {
+            finalMarketValue = parseFloat(cleanedHoldings.reduce((sum, h) => sum + (parseFloat(h.price) || 0), 0).toFixed(2));
+        }
+        await fbRef.current.updateDoc(fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid, 'accounts', editTarget.id), { marketValue: finalMarketValue, holdings: cleanedHoldings, customRate: null }); 
         setModal(null); 
     };
 
     const handleBudgetSubmit = (val) => { setMonthlyBudget(val); saveData('settings', { budget: parseFloat(val) }, 'config'); };
     const handleAddCategory = () => { if(!newCatForm.name) return; const newCats = {...categories}; newCats[newCatForm.type].push({ name: newCatForm.name, icon: newCatForm.icon, subs: [] }); setCategories(newCats); saveData('settings', {categories: newCats}, 'config'); };
     const handleDeleteCategory = (catName) => { const newCats = {...categories}; newCats[editingCategoryType] = newCats[editingCategoryType].filter(c => c.name !== catName); setCategories(newCats); saveData('settings', {categories: newCats}, 'config'); };
-    const handleRatesSubmit = () => { saveData('settings', exchangeRates, 'rates'); setModal(null); };
+    const handleRatesSubmit = () => {
+        const cleanedRates = { TWD: 1 };
+        CURRENCIES.forEach(c => {
+            if (c === 'TWD') return;
+            const val = parseFloat(exchangeRates[c]);
+            cleanedRates[c] = (Number.isFinite(val) && val > 0) ? val : (DEFAULT_RATES[c] || 1);
+        });
+        setExchangeRates(cleanedRates);
+        saveData('settings', cleanedRates, 'rates');
+        setModal(null);
+    };
     const updateAdvanceRow = (index, field, value) => { const newAdvances = [...splitData.advances]; newAdvances[index][field] = value; setSplitData({...splitData, advances: newAdvances}); };
     const addAdvanceRow = () => { setSplitData({...splitData, advances: [...splitData.advances, { debtor: '', amount: '' }]}); };
     const removeAdvanceRow = (index) => { if (splitData.advances.length <= 1) return; const newAdvances = splitData.advances.filter((_, i) => i !== index); setSplitData({...splitData, advances: newAdvances}); };
@@ -687,6 +949,7 @@ function App() {
             setIsAdvanceSplit(false); 
             setIsOffset(false); 
             setSplitData({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
+            setStockForm({ enabled: false, symbol: '', shares: '' });
             setInstallment({ enabled: false, periods: 3 });
         } else {
             setEditingTx(null);
@@ -706,6 +969,7 @@ function App() {
             setIsAdvanceSplit(false); 
             setIsOffset(false); 
             setSplitData({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
+            setStockForm({ enabled: false, symbol: '', shares: '' });
             setInstallment({ enabled: false, periods: 3 });
         }
         setModal('tx');
@@ -761,12 +1025,13 @@ function App() {
                 const jsonData = window.XLSX.utils.sheet_to_json(wb.Sheets[wsName], { raw: false });
                 if (!jsonData || jsonData.length === 0) { alert("檔案內容為空"); setIsImporting(false); return; }
 
-                const batch = fbRef.current.writeBatch(dbRef.current);
                 const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
                 const txCol = fbRef.current.collection(userRef, 'transactions');
-                let importCount = 0; const normalize = (str) => String(str || '').replace(/\s+/g, '').toLowerCase();
+                const normalize = (str) => String(str || '').replace(/\s+/g, '').toLowerCase();
+                const rowsToImport = [];
+                const baseTime = Date.now();
 
-                jsonData.forEach(row => {
+                jsonData.forEach((row, idx) => {
                     let rawDate = row['日期']; let date = ''; if (!rawDate) return; 
                     if (typeof rawDate === 'number') {
                         const excelDate = new Date(Math.round((rawDate - 25569) * 86400 * 1000));
@@ -774,7 +1039,8 @@ function App() {
                     } else {
                         try { let d = new Date(rawDate); if (isNaN(d.getTime())) d = new Date(); date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; } catch (e) { return; }
                     }
-                    const amount = parseFloat(row['金額']); const toAmount = parseFloat(row['轉入金額']) || ''; 
+                    const amount = parseFloat(row['金額']);
+                    const parsedToAmount = parseFloat(row['轉入金額']);
                     const category = row['主類別'] || '未分類'; const subCategory = row['子類別'] || ''; const note = row['備註'] || '';
                     if (!date || isNaN(amount)) return;
 
@@ -783,16 +1049,56 @@ function App() {
                     
                     const acc = accounts.find(a => normalize(a.name) === normalize(String(row['帳戶'] || '')));
                     const accountId = acc ? acc.id : (accounts[0]?.id || ''); 
+                    const appliedRate = (acc && acc.currency !== 'TWD') ? (exchangeRates[acc.currency] || 1) : 1;
                     let toAccountId = '';
                     if (type === 'transfer' && row['轉入帳戶']) {
                         const toAcc = accounts.find(a => normalize(a.name) === normalize(String(row['轉入帳戶'] || '')));
                         if (toAcc) toAccountId = toAcc.id;
                     }
-                    batch.set(fbRef.current.doc(txCol), { date, amount, toAmount, type, category, subCategory, accountId, toAccountId, note: note + (acc ? '' : ' (匯入:未知帳戶)'), debtor: row['代墊對象'] || '', createdAt: new Date().toISOString() });
-                    importCount++;
+                    const txDoc = {
+                        date,
+                        amount,
+                        type,
+                        category,
+                        subCategory,
+                        accountId,
+                        bookId: currentBook.id,
+                        exchangeRate: appliedRate,
+                        note: note + (acc ? '' : ' (匯入:未知帳戶)'),
+                        debtor: row['代墊對象'] || '',
+                        createdAt: new Date(baseTime + idx).toISOString()
+                    };
+                    if (type === 'transfer') {
+                        txDoc.toAccountId = toAccountId;
+                        if (Number.isFinite(parsedToAmount)) txDoc.toAmount = parsedToAmount;
+                    }
+                    if (type === 'advance') {
+                        txDoc.isSettled = false;
+                    }
+                    rowsToImport.push(txDoc);
                 });
-                await batch.commit(); alert(`成功匯入 ${importCount} 筆交易！`);
-            } catch (err) { alert("匯入失敗"); } finally { setIsImporting(false); if (fileInputRef.current) fileInputRef.current.value = ''; }
+
+                if (rowsToImport.length === 0) {
+                    alert("找不到可匯入的有效交易資料，請確認欄位名稱（日期、金額等）");
+                    return;
+                }
+
+                // Firestore 單次 writeBatch 上限為 500 筆，以每批 450 筆分段寫入
+                const BATCH_LIMIT = 450;
+                for (let i = 0; i < rowsToImport.length; i += BATCH_LIMIT) {
+                    const batch = fbRef.current.writeBatch(dbRef.current);
+                    const chunk = rowsToImport.slice(i, i + BATCH_LIMIT);
+                    chunk.forEach(item => {
+                        batch.set(fbRef.current.doc(txCol), item);
+                    });
+                    await batch.commit();
+                }
+
+                alert(`成功匯入 ${rowsToImport.length} 筆交易！`);
+            } catch (err) {
+                console.error("匯入失敗詳情:", err);
+                alert(`匯入失敗：${err?.message || '請確認檔案格式'}`);
+            } finally { setIsImporting(false); if (fileInputRef.current) fileInputRef.current.value = ''; }
         };
         reader.readAsBinaryString(file);
     };
@@ -803,8 +1109,32 @@ function App() {
                 <div className="bg-white max-w-md w-full p-8 rounded-3xl shadow-xl">
                     <div className="flex justify-center mb-6 text-stone-800"><Icon name="settings" size={48}/></div>
                     <h2 className="text-xl font-bold text-center mb-4">輸入 Firebase 設定</h2>
+                    {error && (
+                        <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                            <div className="font-bold mb-0.5">{error.title}</div>
+                            <div>{error.message}</div>
+                        </div>
+                    )}
                     <textarea className="w-full h-48 p-4 bg-stone-50 rounded-xl text-xs font-mono mb-4 border" placeholder='{ "apiKey": "..." }' value={configInput} onChange={e=>setConfigInput(e.target.value)}/>
                     <button onClick={handleSaveConfig} className="w-full bg-rose-500 text-white py-3 rounded-xl font-bold">儲存</button>
+                </div>
+            </div>
+        );
+    }
+
+    if (error && !user) {
+        return (
+            <div className="min-h-screen bg-stone-50 flex items-center justify-center p-6">
+                <div className="bg-white max-w-sm w-full p-8 rounded-3xl shadow-xl text-center space-y-4">
+                    <div className="mx-auto w-14 h-14 rounded-full bg-rose-50 text-rose-500 flex items-center justify-center">
+                        <Icon name="alert-triangle" size={30}/>
+                    </div>
+                    <h2 className="text-xl font-bold text-stone-800">{error.title || '發生錯誤'}</h2>
+                    <p className="text-sm text-stone-500 break-words">{error.message}</p>
+                    <div className="flex flex-col gap-2 pt-2">
+                        <button onClick={() => window.location.reload()} className="w-full bg-rose-500 text-white py-3 rounded-xl font-bold shadow">重新連線</button>
+                        <button onClick={() => { localStorage.removeItem('my_ledger_firebase_config'); window.location.reload(); }} className="w-full bg-stone-100 text-stone-600 py-2.5 rounded-xl text-sm font-bold">重設 Firebase 設定</button>
+                    </div>
                 </div>
             </div>
         );
@@ -825,7 +1155,13 @@ function App() {
                     <header className="sticky top-0 z-20 bg-white border-b border-stone-100 px-6 py-4 flex justify-between items-center shadow-sm">
                         <button onClick={()=>{setViewingAccount(null); setIsReconcileMode(false);}} className="p-2 bg-stone-100 rounded-lg hover:bg-stone-200"><Icon name="arrow-left" className="text-stone-600"/></button>
                         <h1 className="font-bold text-lg text-stone-800">{viewingAccount.name} <span className="text-xs text-stone-400 opacity-75">{viewingAccount.currency}</span></h1>
-                        <div className="w-10"></div>
+                        <button
+                            onClick={togglePrivacyMode}
+                            title={isPrivacyMode ? '顯示金額' : '隱藏金額 (隱私模式)'}
+                            className={`p-2 rounded-lg transition-colors ${isPrivacyMode ? 'bg-stone-800 text-white' : 'bg-stone-100 text-stone-500 hover:bg-stone-200'}`}
+                        >
+                            <Icon name={isPrivacyMode ? 'eye-off' : 'eye'} size={18}/>
+                        </button>
                     </header>
                     
                     <div className="p-4 space-y-4">
@@ -848,7 +1184,7 @@ function App() {
                             <div className="flex justify-between items-start mb-4">
                                 <div>
                                     <p className="text-xs text-stone-400 mb-1">當前餘額</p>
-                                    <h2 className="text-3xl font-black tabular-nums">${safeNum(accountDetailData && accountDetailData.currentBalance)}</h2>
+                                    <h2 className="text-3xl font-black tabular-nums">${maskAmt(accountDetailData && accountDetailData.currentBalance, isPrivacyMode)}</h2>
                                 </div>
                                 
                                 {viewingAccount.type === 'credit' && (
@@ -875,9 +1211,9 @@ function App() {
                             </div>
                             
                             <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">收入</p><p className="font-bold text-emerald-400">+${safeNum(accountDetailData && accountDetailData.stats.mIncome)}</p></div>
-                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">支出</p><p className="font-bold text-rose-400">-${safeNum(accountDetailData && accountDetailData.stats.mExpense)}</p></div>
-                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">轉帳</p><p className={`font-bold ${accountDetailData && accountDetailData.stats.mTrans >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{accountDetailData && accountDetailData.stats.mTrans > 0 ? '+' : ''}{safeNum(accountDetailData && accountDetailData.stats.mTrans)}</p></div>
+                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">收入</p><p className="font-bold text-emerald-400">+${maskAmt(accountDetailData && accountDetailData.stats.mIncome, isPrivacyMode)}</p></div>
+                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">支出</p><p className="font-bold text-rose-400">-${maskAmt(accountDetailData && accountDetailData.stats.mExpense, isPrivacyMode)}</p></div>
+                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">轉帳</p><p className={`font-bold ${accountDetailData && accountDetailData.stats.mTrans >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{!isPrivacyMode && accountDetailData && accountDetailData.stats.mTrans > 0 ? '+' : ''}{maskAmt(accountDetailData && accountDetailData.stats.mTrans, isPrivacyMode)}</p></div>
                             </div>
                             
                             <div className="mt-4 pt-4 border-t border-white/10 flex justify-between items-center">
@@ -903,13 +1239,14 @@ function App() {
                             getCategoryIcon={getCategoryIcon}
                             handleReorder={handleReorder}
                             deleteData={deleteData}
+                            isPrivacyMode={isPrivacyMode}
                         />
                         <button onClick={() => openTxModal('expense')} className="fixed bottom-8 right-6 bg-rose-500 text-white p-4 rounded-full shadow-xl z-30 transition-transform active:scale-95 border-4 border-stone-50"><Icon name="plus" size={32} /></button>
                     </div>
                 </div>
             ) : (
                 <React.Fragment>
-                    <Header currentBook={currentBook} setIsBookSelectOpen={()=>setModal('bookSelect')} user={user} handleGoogleLogin={handleGoogleLogin} />
+                    <Header currentBook={currentBook} setIsBookSelectOpen={()=>setModal('bookSelect')} user={user} handleGoogleLogin={handleGoogleLogin} isPrivacyMode={isPrivacyMode} togglePrivacyMode={togglePrivacyMode} />
                     
                     <main className="p-4 space-y-6">
                         {activeTab === 'home' && (
@@ -929,6 +1266,7 @@ function App() {
                                 deleteData={deleteData}
                                 getCategoryIcon={getCategoryIcon}
                                 handleUndoRepayment={handleUndoRepayment}
+                                isPrivacyMode={isPrivacyMode}
                             />
                         )}
 
@@ -940,9 +1278,10 @@ function App() {
                                 setEditTarget={setEditTarget} setAccForm={setAccForm} setModal={setModal} 
                                 setViewingAccount={setViewingAccount} setAccountDetailMonth={setAccountDetailMonth} 
                                 currentLedgerMonth={currentLedgerMonth} dragItem={dragItem} dragOverItem={dragOverItem} 
-                                handleSort={handleSort} openAccModalCorrect={openAccModalCorrect} deleteData={deleteData}
+                                handleSort={handleSort} handleMoveAccount={handleMoveAccount} openAccModalCorrect={openAccModalCorrect} deleteData={deleteData}
                                 setHoldingForm={setHoldingForm} setNewMarketValue={setNewMarketValue} 
                                 showArchived={showArchived} setShowArchived={setShowArchived}
+                                isPrivacyMode={isPrivacyMode}
                             />
                         )}
 
@@ -958,6 +1297,7 @@ function App() {
                                 handleImportFile={handleImportFile}
                                 fileInputRef={fileInputRef}
                                 isImporting={isImporting}
+                                isPrivacyMode={isPrivacyMode}
                             />
                         )}
 
@@ -970,6 +1310,7 @@ function App() {
                                 expandedCategory={expandedCategory} setExpandedCategory={setExpandedCategory}
                                 expandedSubCategory={expandedSubCategory} setExpandedSubCategory={setExpandedSubCategory}
                                 openTxModal={openTxModal} accounts={accounts} exchangeRates={exchangeRates}
+                                isPrivacyMode={isPrivacyMode}
                             />
                         )}
 
@@ -982,6 +1323,7 @@ function App() {
                                 setSettleDate={setSettleDate}
                                 setModal={setModal}
                                 handleVoidAdvance={handleVoidAdvance}
+                                isPrivacyMode={isPrivacyMode}
                             />
                         )}
                     </main>
@@ -1004,13 +1346,14 @@ function App() {
 
             {modal === 'tx' && (
                 <TransactionModal
-                    txForm={txForm} setTxForm={setTxForm}
+                    txForm={txForm} setTxForm={setTxForm} editingTx={editingTx}
                     categories={categories} accounts={accounts} exchangeRates={exchangeRates} stats={stats}
                     isOffset={isOffset} setIsOffset={setIsOffset} offsetTargetId={offsetTargetId} setOffsetTargetId={setOffsetTargetId}
                     installment={installment} setInstallment={setInstallment}
                     isAdvanceSplit={isAdvanceSplit} setIsAdvanceSplit={setIsAdvanceSplit} splitData={splitData} setSplitData={setSplitData}
+                    stockForm={stockForm} setStockForm={setStockForm}
                     updateAdvanceRow={updateAdvanceRow} removeAdvanceRow={removeAdvanceRow} addAdvanceRow={addAdvanceRow}
-                    handleVoiceInput={handleVoiceInput} handleTxSave={handleTxSave}
+                    handleTxSave={handleTxSave}
                     setModal={setModal} setEditingCategory={setEditingCategory} setEditingCategoryType={setEditingCategoryType}
                 />
             )}
@@ -1106,7 +1449,20 @@ function App() {
                     settleToAccount={settleToAccount} setSettleToAccount={setSettleToAccount} 
                     accounts={accounts} handleSettle={handleSettle} setModal={setModal} 
                 />
-            )}            
+            )}
+
+            {error && (
+                <div className="fixed inset-0 z-[300] bg-black/50 flex items-center justify-center p-4">
+                    <div className="bg-white w-full max-w-sm p-6 rounded-2xl shadow-xl space-y-3">
+                        <div className="flex items-center gap-2 text-rose-600 font-bold text-lg">
+                            <Icon name="alert-triangle" size={20}/>
+                            <span>{error.title || '發生錯誤'}</span>
+                        </div>
+                        <p className="text-sm text-stone-600 break-words">{error.message}</p>
+                        <button onClick={() => setError(null)} className="w-full bg-stone-800 text-white py-2.5 rounded-xl font-bold">我知道了</button>
+                    </div>
+                </div>
+            )}
         </div> 
     );
 } 

@@ -1,14 +1,217 @@
+import { CURRENCIES, EXCHANGE_RATE_PROVIDERS } from './constants.js';
+
 // 取得本地今天的日期字串 (YYYY-MM-DD)
 export const getLocalToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 
 // 取得本地本月的日期字串 (YYYY-MM)
 export const getLocalMonth = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; };
 
-// 日期月份加減計算
-export const addMonths = (dStr, m) => { const [y,M,d]=dStr.split('-').map(Number); const nd=new Date(y,M-1+m,1); if(m>0) return `${nd.getFullYear()}-${String(nd.getMonth()+1).padStart(2,'0')}-01`; const maxD=new Date(nd.getFullYear(),nd.getMonth()+1,0).getDate(); return `${nd.getFullYear()}-${String(nd.getMonth()+1).padStart(2,'0')}-${String(Math.min(d,maxD)).padStart(2,'0')}`; };
+// 日期月份加減計算 (保留原日期，若目標月天數較少則取該月最後一天)
+export const addMonths = (dStr, m) => {
+    const [y, M, d] = dStr.split('-').map(Number);
+    const nd = new Date(y, M - 1 + m, 1);
+    const maxD = new Date(nd.getFullYear(), nd.getMonth() + 1, 0).getDate();
+    return `${nd.getFullYear()}-${String(nd.getMonth() + 1).padStart(2, '0')}-${String(Math.min(d, maxD)).padStart(2, '0')}`;
+};
 
 // 取得星期幾
 export const getDayOfWeek = (dateStr) => { const days = ['週日', '週一', '週二', '週三', '週四', '週五', '週六']; return days[new Date(dateStr).getDay()]; };
 
 // 安全的數字格式化 (加入千分位逗號)
 export const safeNum = (val) => { if (val === null || val === undefined) return "0"; const num = parseFloat(val); if (isNaN(num)) return "0"; return num.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 }); };
+
+// 隱私模式金額遮罩
+export const maskAmt = (val, isPrivacyMode) => (isPrivacyMode ? '****' : safeNum(val));
+
+// 統一抓取公開即時匯率 (ExchangeRate-API 為主，jsDelivr / Cloudflare CDN 為備援)
+// 回傳格式：{ rates: { TWD: 1, USD: 32.xx, ... }, source: string, updatedAt: string }
+export const fetchLiveExchangeRates = async () => {
+    let lastError = null;
+
+    for (const provider of EXCHANGE_RATE_PROVIDERS) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+            const res = await fetch(provider.url, { signal: controller.signal });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+
+            const rawMap = provider.type === 'er-api' ? data?.rates : data?.twd;
+            if (!rawMap || typeof rawMap !== 'object') {
+                throw new Error('匯率資料格式異常');
+            }
+
+            const rates = { TWD: 1 };
+            CURRENCIES.forEach(c => {
+                if (c === 'TWD') return;
+                const key = provider.type === 'er-api' ? c : c.toLowerCase();
+                const foreignPerTwd = parseFloat(rawMap[key]);
+                if (Number.isFinite(foreignPerTwd) && foreignPerTwd > 0) {
+                    const twdPerForeign = 1 / foreignPerTwd;
+                    const decimals = twdPerForeign < 1 ? 4 : 2;
+                    rates[c] = parseFloat(twdPerForeign.toFixed(decimals));
+                }
+            });
+
+            if (Object.keys(rates).length <= 1) {
+                throw new Error('未取得有效幣別匯率');
+            }
+
+            let updatedAt = getLocalToday();
+            if (provider.type === 'er-api' && data.time_last_update_utc) {
+                const parsed = new Date(data.time_last_update_utc);
+                if (!isNaN(parsed.getTime())) {
+                    updatedAt = `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+                }
+            } else if (provider.type === 'fawaz' && data.date) {
+                updatedAt = String(data.date);
+            }
+
+            return { rates, source: provider.name, updatedAt };
+        } catch (err) {
+            lastError = err;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    throw lastError || new Error('無法取得即時匯率');
+};
+
+// 正規化持股資料（向下相容舊版僅有 { symbol, qty, price(總市值) } 的格式）
+export const normalizeHolding = (h = {}) => {
+    const symbol = String(h.symbol || '').trim().toUpperCase();
+    const qty = parseFloat(h.qty) || 0;
+    const rawPrice = parseFloat(h.price) || 0;
+    const hasUnitPrice = h.unitPrice !== undefined && h.unitPrice !== '' && h.unitPrice !== null;
+    const unitPrice = hasUnitPrice
+        ? (parseFloat(h.unitPrice) || 0)
+        : (qty > 0 && rawPrice > 0 ? parseFloat((rawPrice / qty).toFixed(4)) : 0);
+    const price = (qty > 0 && unitPrice > 0)
+        ? parseFloat((qty * unitPrice).toFixed(2))
+        : rawPrice;
+    const hasCost = h.cost !== undefined && h.cost !== '' && h.cost !== null && !isNaN(parseFloat(h.cost));
+    const cost = hasCost ? parseFloat(h.cost) : null;
+    return { symbol, qty, unitPrice, price, cost };
+};
+
+export const normalizeHoldings = (holdings = []) => {
+    if (!Array.isArray(holdings)) return [];
+    return holdings.map(normalizeHolding);
+};
+
+export const calcHoldingsMarketValue = (holdings = []) => {
+    const sum = normalizeHoldings(holdings).reduce((s, h) => s + (parseFloat(h.price) || 0), 0);
+    return parseFloat(sum.toFixed(2));
+};
+
+// 股票買賣自動連動持股（買進累加股數與成本、賣出扣除股數與比例成本）
+export const applyStockTradeToHoldings = (holdings = [], trade = {}) => {
+    const list = normalizeHoldings(holdings).map(h => ({ ...h }));
+    const symbol = String(trade.symbol || '').trim().toUpperCase();
+    const shares = parseFloat(trade.shares) || 0;
+    const totalAmount = parseFloat(trade.totalAmount) || 0;
+    const action = trade.action;
+
+    if (!symbol || shares <= 0 || (action !== 'buy' && action !== 'sell')) {
+        return { holdings: list, marketValue: calcHoldingsMarketValue(list) };
+    }
+
+    const tradeUnitPrice = totalAmount > 0 ? parseFloat((totalAmount / shares).toFixed(4)) : 0;
+    const idx = list.findIndex(h => h.symbol === symbol);
+
+    if (action === 'buy') {
+        if (idx > -1) {
+            const cur = list[idx];
+            const newQty = parseFloat((cur.qty + shares).toFixed(6));
+            const newUnitPrice = tradeUnitPrice > 0 ? tradeUnitPrice : cur.unitPrice;
+            const newPrice = newUnitPrice > 0 ? parseFloat((newQty * newUnitPrice).toFixed(2)) : parseFloat((cur.price + totalAmount).toFixed(2));
+            const baseCost = cur.cost !== null ? cur.cost : (cur.price || 0);
+            const newCost = parseFloat((baseCost + totalAmount).toFixed(2));
+            list[idx] = { ...cur, qty: newQty, unitPrice: newUnitPrice, price: newPrice, cost: newCost };
+        } else {
+            list.push({
+                symbol,
+                qty: parseFloat(shares.toFixed(6)),
+                unitPrice: tradeUnitPrice,
+                price: parseFloat(totalAmount.toFixed(2)),
+                cost: parseFloat(totalAmount.toFixed(2))
+            });
+        }
+    } else if (action === 'sell') {
+        if (idx > -1) {
+            const cur = list[idx];
+            const newQty = Math.max(0, parseFloat((cur.qty - shares).toFixed(6)));
+            if (newQty <= 0.000001) {
+                list.splice(idx, 1);
+            } else {
+                const newUnitPrice = tradeUnitPrice > 0 ? tradeUnitPrice : cur.unitPrice;
+                const newPrice = newUnitPrice > 0 ? parseFloat((newQty * newUnitPrice).toFixed(2)) : parseFloat((cur.price * (newQty / cur.qty)).toFixed(2));
+                let newCost = cur.cost;
+                if (cur.cost !== null) {
+                    const explicitCost = parseFloat(trade.costAmount);
+                    const reducedCost = (Number.isFinite(explicitCost) && explicitCost >= 0)
+                        ? explicitCost
+                        : (cur.qty > 0 ? cur.cost * (Math.min(cur.qty, shares) / cur.qty) : 0);
+                    newCost = Math.max(0, parseFloat((cur.cost - reducedCost).toFixed(2)));
+                }
+                list[idx] = { ...cur, qty: newQty, unitPrice: newUnitPrice, price: newPrice, cost: newCost };
+            }
+        }
+    }
+
+    return { holdings: list, marketValue: calcHoldingsMarketValue(list) };
+};
+
+// 刪除交易時還原對應持股變動
+export const revertStockTradeFromHoldings = (holdings = [], stockTrade = {}) => {
+    const list = normalizeHoldings(holdings).map(h => ({ ...h }));
+    const symbol = String(stockTrade.symbol || '').trim().toUpperCase();
+    const shares = parseFloat(stockTrade.shares) || 0;
+    const totalAmount = parseFloat(stockTrade.totalAmount) || 0;
+    const costAmount = parseFloat(stockTrade.costAmount);
+    const action = stockTrade.action;
+
+    if (!symbol || shares <= 0) {
+        return { holdings: list, marketValue: calcHoldingsMarketValue(list) };
+    }
+
+    const idx = list.findIndex(h => h.symbol === symbol);
+
+    if (action === 'buy') {
+        // 還原買進 -> 扣除股數與當初買進成本
+        if (idx > -1) {
+            const cur = list[idx];
+            const newQty = Math.max(0, parseFloat((cur.qty - shares).toFixed(6)));
+            if (newQty <= 0.000001) {
+                list.splice(idx, 1);
+            } else {
+                const newPrice = cur.unitPrice > 0 ? parseFloat((newQty * cur.unitPrice).toFixed(2)) : Math.max(0, parseFloat((cur.price - totalAmount).toFixed(2)));
+                const newCost = cur.cost !== null ? Math.max(0, parseFloat((cur.cost - totalAmount).toFixed(2))) : null;
+                list[idx] = { ...cur, qty: newQty, price: newPrice, cost: newCost };
+            }
+        }
+    } else if (action === 'sell') {
+        // 還原賣出 -> 加回股數與當初扣除的成本
+        const restoredCost = (Number.isFinite(costAmount) && costAmount >= 0) ? costAmount : totalAmount;
+        const unitPrice = shares > 0 && totalAmount > 0 ? parseFloat((totalAmount / shares).toFixed(4)) : 0;
+        if (idx > -1) {
+            const cur = list[idx];
+            const newQty = parseFloat((cur.qty + shares).toFixed(6));
+            const keepUnit = cur.unitPrice > 0 ? cur.unitPrice : unitPrice;
+            const newPrice = keepUnit > 0 ? parseFloat((newQty * keepUnit).toFixed(2)) : parseFloat((cur.price + totalAmount).toFixed(2));
+            const newCost = cur.cost !== null ? parseFloat((cur.cost + restoredCost).toFixed(2)) : parseFloat(restoredCost.toFixed(2));
+            list[idx] = { ...cur, qty: newQty, unitPrice: keepUnit, price: newPrice, cost: newCost };
+        } else {
+            list.push({
+                symbol,
+                qty: parseFloat(shares.toFixed(6)),
+                unitPrice,
+                price: parseFloat((unitPrice > 0 ? shares * unitPrice : restoredCost).toFixed(2)),
+                cost: parseFloat(restoredCost.toFixed(2))
+            });
+        }
+    }
+
+    return { holdings: list, marketValue: calcHoldingsMarketValue(list) };
+};

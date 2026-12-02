@@ -1,15 +1,17 @@
 import React, { useMemo } from 'react';
 import { Icon } from '../components/Icon';
-import { safeNum, getLocalToday, getLocalMonth } from '../utils';
+import { safeNum, maskAmt, getLocalToday, getLocalMonth, normalizeHoldings } from '../utils';
 import { ACCOUNT_TYPES } from '../constants';
 
 export const AssetsTab = ({
     stats, retireProgress, retirementInsight, retirement, recurring,
     accounts, exchangeRates, transactions, trendData, analysisData,
     setEditTarget, setAccForm, setModal, setViewingAccount, setAccountDetailMonth, currentLedgerMonth,
-    dragItem, dragOverItem, handleSort, openAccModalCorrect, deleteData,
-    setHoldingForm, setNewMarketValue, showArchived, setShowArchived
+    dragItem, dragOverItem, handleSort, handleMoveAccount, openAccModalCorrect, deleteData,
+    setHoldingForm, setNewMarketValue, showArchived, setShowArchived,
+    isPrivacyMode
 }) => {
+    const fmt = (val) => maskAmt(val, isPrivacyMode);
     // === 內部邏輯處理區 ===
     const getRate = (accId) => { const acc = accounts.find(a => a.id === accId); return acc ? (exchangeRates[acc.currency] || 1) : 1; };
     const today = new Date(); const currentMonth = today.getMonth() + 1; 
@@ -54,10 +56,10 @@ export const AssetsTab = ({
     const spBank = getBankBal('永豐', '大戶'); const otherDebt = getOtherCardBilledDebt(); 
 
     const cardWarnings = [];
-    if (tsDebt > 0 && tsBank < tsDebt) cardWarnings.push(`台新缺 $${safeNum(tsDebt - tsBank)}`);
-    if (hsbcDebt > 0 && hsbcBank < hsbcDebt) cardWarnings.push(`匯豐缺 $${safeNum(hsbcDebt - hsbcBank)}`);
-    if (dawhoDebt > 0 && dawhoBank < dawhoDebt) cardWarnings.push(`大戶缺 $${safeNum(dawhoDebt - dawhoBank)}`);
-    if (otherDebt > 0 && spBank < otherDebt) cardWarnings.push(`永豐缺 $${safeNum(otherDebt - spBank)}`);
+    if (tsDebt > 0 && tsBank < tsDebt) cardWarnings.push(`台新缺 $${fmt(tsDebt - tsBank)}`);
+    if (hsbcDebt > 0 && hsbcBank < hsbcDebt) cardWarnings.push(`匯豐缺 $${fmt(hsbcDebt - hsbcBank)}`);
+    if (dawhoDebt > 0 && dawhoBank < dawhoDebt) cardWarnings.push(`大戶缺 $${fmt(dawhoDebt - dawhoBank)}`);
+    if (otherDebt > 0 && spBank < otherDebt) cardWarnings.push(`永豐缺 $${fmt(otherDebt - spBank)}`);
 
     const mainPower = dawhoBank + spBank; 
     const lastMonthIncome = trendData[4] ? trendData[4].income : 0;
@@ -76,24 +78,25 @@ export const AssetsTab = ({
     let aiMessage = ""; let aiIcon = "bot"; let aiColor = "bg-sky-50 text-sky-600 border-sky-100";
 
     if (thisMonthRemainingFixedCost > 0 && mainPower < thisMonthRemainingFixedCost) {
-        aiMessage = `🛑 生存紅線警告：永豐與大戶餘額 ($${safeNum(mainPower)}) 已不夠支付本月剩餘的固定帳單 ($${safeNum(thisMonthRemainingFixedCost)})！在月底薪水入帳前，請絕對停止非必要花費！`;
+        aiMessage = `🛑 生存紅線警告：永豐與大戶餘額 ($${fmt(mainPower)}) 已不夠支付本月剩餘的固定帳單 ($${fmt(thisMonthRemainingFixedCost)})！在月底薪水入帳前，請絕對停止非必要花費！`;
         aiIcon = "alert-octagon"; aiColor = "bg-rose-50 text-rose-600 border-rose-200 ring-1 ring-rose-200";
     } else if (cardWarnings.length > 0) {
         aiMessage = `⚠️ 卡費轉帳提醒：以下專戶餘額不足以扣繳「本期卡費」，請記得於繳款日前安排轉帳 👉 ${cardWarnings.join('、')}。`;
         aiIcon = "bell-ring"; aiColor = "bg-orange-50 text-orange-600 border-orange-200";
     } else if (isTrulyOverdrawn) {
-        aiMessage = `📉 本月花費 ($${safeNum(stats.exp)}) 已超出「上月總收入」水準！建議立刻檢視「${analysisData.chart[0]?.name || '最大'}」類別，控制後續支出。`;
+        aiMessage = `📉 本月花費 ($${fmt(stats.exp)}) 已超出「上月總收入」水準！建議立刻檢視「${analysisData.chart[0]?.name || '最大'}」類別，控制後續支出。`;
         aiIcon = "alert-triangle"; aiColor = "bg-rose-50 text-rose-600 border-rose-200";
     } else if (isTemporarilyNegative) {
-        aiMessage = `目前帳面暫時透支 $${safeNum(stats.exp - stats.inc)}，但以您平時的薪資水準來看，資金仍在安全範圍，請安心生活。`;
+        aiMessage = `目前帳面暫時透支 $${fmt(stats.exp - stats.inc)}，但以您平時的薪資水準來看，資金仍在安全範圍，請安心生活。`;
         aiIcon = "coffee"; aiColor = "bg-blue-50 text-blue-600 border-blue-200";
     } else {
         aiMessage = `✅ 財務狀態極佳！各專戶餘額充足，本期卡費防護網正常運作中。保持目前的儲蓄節奏，離退休目標會越來越近！`;
         aiIcon = "check-circle"; aiColor = "bg-emerald-50 text-emerald-600 border-emerald-200";
     }
 
-    // === 💡 新增：控制里程碑是否展開的狀態 ===
+    // === 💡 新增：控制里程碑是否展開的狀態 & 帳戶排序模式 ===
     const [isMilestoneExpanded, setIsMilestoneExpanded] = React.useState(false);
+    const [isSortingAccounts, setIsSortingAccounts] = React.useState(false);
 
     // === 百萬里程碑 (手動精準設定 + 天數計算核心) ===
     const MANUAL_MILESTONES = {
@@ -166,9 +169,9 @@ export const AssetsTab = ({
             <div className="flex justify-between items-center mb-4">
                 <div>
                     <p className="text-sm text-stone-500 font-bold">總資產 (TWD)</p>
-                    <h2 className="text-3xl font-black text-stone-800 tabular-nums">${safeNum(stats.totalAsset)}</h2>
+                    <h2 className="text-3xl font-black text-stone-800 tabular-nums">${fmt(stats.totalAsset)}</h2>
                 </div>
-                <button onClick={()=>{setEditTarget(null); setAccForm({name:'', type:'cash', currency:'TWD', initialBalance:'', includeInTotal: true}); setModal('acc')}}>
+                <button onClick={() => openAccModalCorrect(null)}>
                     <Icon name="plus-circle" className="text-rose-500" size={32}/>
                 </button>
             </div>
@@ -182,7 +185,7 @@ export const AssetsTab = ({
                     <div className="h-full bg-gradient-to-r from-yellow-400 to-rose-500" style={{width:`${Math.min(100, retireProgress.pct)}%`}}></div>
                 </div>
                 <p className="text-xs text-stone-400 flex justify-between">
-                    <span>目標 ${safeNum(Math.round(retireProgress.target/10000))} 萬</span>
+                    <span>目標 ${isPrivacyMode ? '****' : `${safeNum(Math.round(retireProgress.target/10000))} 萬`}</span>
                     <span>剩 {retireProgress.years} 年</span>
                 </p>
                 <div className={`mt-3 p-2 rounded-lg bg-white/10 text-xs flex items-start gap-2 ${retirementInsight.color}`}>
@@ -221,7 +224,7 @@ export const AssetsTab = ({
                                         </div>
                                         <div className="text-sm font-bold text-stone-700 flex items-center gap-1">
                                             <Icon name="hourglass" size={14} className="text-amber-500" /> 
-                                            剩餘 ${safeNum(m.remaining)}
+                                            剩餘 ${fmt(m.remaining)}
                                         </div>
                                     </div>
                                 ) : (
@@ -257,25 +260,63 @@ export const AssetsTab = ({
                     <h4 className="font-bold text-sm mb-1 flex items-center gap-2">AI 專屬財務管家 <span className="text-[10px] bg-white/60 px-1.5 rounded uppercase tracking-wider border border-black/5">客製化</span></h4>
                     <p className="text-xs leading-relaxed opacity-90">{aiMessage}</p>
                     <div className="mt-3 flex flex-wrap gap-2 text-[10px] font-bold opacity-80">
-                        <span className="bg-white/60 px-2 py-1 rounded">流動資產: ${safeNum(liquidAssets)}</span>
-                        <span className="bg-white/60 px-2 py-1 rounded">大戶+永豐活水: ${safeNum(mainPower)}</span>
-                        <span className="bg-white/60 px-2 py-1 rounded">本月剩餘固定扣款: ${safeNum(thisMonthRemainingFixedCost)}</span>
+                        <span className="bg-white/60 px-2 py-1 rounded">流動資產: ${fmt(liquidAssets)}</span>
+                        <span className="bg-white/60 px-2 py-1 rounded">大戶+永豐活水: ${fmt(mainPower)}</span>
+                        <span className="bg-white/60 px-2 py-1 rounded">本月剩餘固定扣款: ${fmt(thisMonthRemainingFixedCost)}</span>
                     </div>
                 </div>
             </div>
             
+            {activeAccounts.length > 0 && (
+                <div className="flex items-center justify-between px-1 pt-1">
+                    <span className="text-xs font-bold text-stone-400">我的帳戶 ({activeAccounts.length})</span>
+                    {activeAccounts.length > 1 && (
+                        <button
+                            onClick={() => setIsSortingAccounts(!isSortingAccounts)}
+                            className={`text-xs font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors ${isSortingAccounts ? 'bg-rose-500 text-white shadow-sm' : 'bg-stone-100 text-stone-500 hover:bg-stone-200'}`}
+                        >
+                            <Icon name={isSortingAccounts ? 'check' : 'arrow-up-down'} size={13} />
+                            {isSortingAccounts ? '完成排序' : '調整排序'}
+                        </button>
+                    )}
+                </div>
+            )}
+
             <div className="grid gap-3">
-                {activeAccounts.map((acc) => {
+                {activeAccounts.map((acc, activeIdx) => {
                     const index = accounts.findIndex(a => a.id === acc.id);
                     const bal = stats.bals[acc.id] || 0;
                     const isDebt = (acc.type === 'credit' || acc.type === 'payable');
                     return (
-                        <div key={acc.id} onClick={() => { setViewingAccount(acc); setAccountDetailMonth(currentLedgerMonth); }} className="bg-white p-4 rounded-xl shadow-sm border border-stone-100 relative cursor-pointer hover:shadow-md transition-shadow" draggable onDragStart={() => (dragItem.current = index)} onDragEnter={() => (dragOverItem.current = index)} onDragEnd={handleSort} onDragOver={(e) => e.preventDefault()}>
-                            <div className="absolute top-1/2 right-4 -translate-y-1/2 text-stone-300 pointer-events-none"><Icon name="chevron-right" size={20} /></div>
-                            <div className="absolute top-3 right-3 flex gap-2" onClick={e => e.stopPropagation()}>
-                                <button onClick={()=>{setEditTarget(acc); openAccModalCorrect(acc);}} className="text-stone-400 hover:text-rose-500 p-1"><Icon name="edit-2" size={16}/></button>
-                                <button onClick={()=>{if(confirm('⚠️ 警告：確定要刪除此帳戶嗎？\n\n建議改用「停用」功能，以免歷史交易資料失去關聯。')) deleteData('accounts', acc.id)}} className="text-stone-400 hover:text-rose-600 p-1"><Icon name="trash-2" size={16}/></button>                                        
-                            </div>
+                        <div key={acc.id} onClick={() => { if (!isSortingAccounts) { setViewingAccount(acc); setAccountDetailMonth(currentLedgerMonth); } }} className={`bg-white p-4 rounded-xl shadow-sm border relative transition-shadow ${isSortingAccounts ? 'border-rose-200 ring-1 ring-rose-100' : 'border-stone-100 cursor-pointer hover:shadow-md'}`} draggable={!isSortingAccounts} onDragStart={() => (dragItem.current = index)} onDragEnter={() => (dragOverItem.current = index)} onDragEnd={handleSort} onDragOver={(e) => e.preventDefault()}>
+                            {!isSortingAccounts && (
+                                <div className="absolute top-1/2 right-4 -translate-y-1/2 text-stone-300 pointer-events-none"><Icon name="chevron-right" size={20} /></div>
+                            )}
+                            {isSortingAccounts ? (
+                                <div className="absolute top-1/2 right-3 -translate-y-1/2 flex flex-col gap-1.5" onClick={e => e.stopPropagation()}>
+                                    <button
+                                        onClick={() => handleMoveAccount(acc.id, -1)}
+                                        disabled={activeIdx === 0}
+                                        className={`p-2 rounded-lg border transition-colors ${activeIdx === 0 ? 'bg-stone-50 border-stone-100 text-stone-200' : 'bg-white border-stone-200 text-stone-600 active:bg-rose-50 active:text-rose-500 shadow-sm'}`}
+                                        aria-label="上移"
+                                    >
+                                        <Icon name="chevron-up" size={18}/>
+                                    </button>
+                                    <button
+                                        onClick={() => handleMoveAccount(acc.id, 1)}
+                                        disabled={activeIdx === activeAccounts.length - 1}
+                                        className={`p-2 rounded-lg border transition-colors ${activeIdx === activeAccounts.length - 1 ? 'bg-stone-50 border-stone-100 text-stone-200' : 'bg-white border-stone-200 text-stone-600 active:bg-rose-50 active:text-rose-500 shadow-sm'}`}
+                                        aria-label="下移"
+                                    >
+                                        <Icon name="chevron-down" size={18}/>
+                                    </button>
+                                </div>
+                            ) : (
+                                <div className="absolute top-3 right-3 flex gap-2" onClick={e => e.stopPropagation()}>
+                                    <button onClick={()=>{setEditTarget(acc); openAccModalCorrect(acc);}} className="text-stone-400 hover:text-rose-500 p-1"><Icon name="edit-2" size={16}/></button>
+                                    <button onClick={()=>{if(confirm('⚠️ 警告：確定要刪除此帳戶嗎？\n\n建議改用「停用」功能，以免歷史交易資料失去關聯。')) deleteData('accounts', acc.id)}} className="text-stone-400 hover:text-rose-600 p-1"><Icon name="trash-2" size={16}/></button>                                        
+                                </div>
+                            )}
                             <div className="flex gap-3 items-center mb-2">
                                 <div className="text-stone-300 cursor-move" onClick={e => e.stopPropagation()}><Icon name="grip-vertical" size={16}/></div>
                                 <div className={`p-2 rounded-lg ${ACCOUNT_TYPES[acc.type]?.color || 'bg-stone-100 text-stone-600'}`}><Icon name={ACCOUNT_TYPES[acc.type]?.iconName || 'wallet'} size={18}/></div>
@@ -289,21 +330,26 @@ export const AssetsTab = ({
                             </div>
                             
                             <p className={`text-2xl font-black tabular-nums ml-7 ${isDebt && bal < 0 ? 'text-rose-600' : 'text-stone-800'}`}>
-                                {isDebt && bal < 0 ? '-' : ''}${safeNum(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
+                                {!isPrivacyMode && isDebt && bal < 0 ? '-' : ''}${fmt(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
                             </p>
                             
-                            {acc.currency!=='TWD' && <p className="text-xs text-stone-400 font-bold tabular-nums ml-7">≈ TWD ${safeNum(Math.round((stats.bals[acc.id]||0) * (exchangeRates[acc.currency]||1)))}</p>}
+                            {acc.currency!=='TWD' && <p className="text-xs text-stone-400 font-bold tabular-nums ml-7">≈ TWD ${fmt(Math.round((stats.bals[acc.id]||0) * (exchangeRates[acc.currency]||1)))}</p>}
                             {acc.type === 'invest' && (
                                 <div className="mt-2 pt-2 border-t flex justify-between items-center text-xs ml-7 mr-6" onClick={e => e.stopPropagation()}>
-                                    <span className="text-stone-400 flex items-center gap-1 font-bold">
-                                        市值: ${safeNum(acc.marketValue || stats.bals[acc.id])}
+                                    <span className="text-stone-400 flex items-center gap-1 font-bold flex-wrap">
+                                        市值: ${fmt(acc.marketValue || stats.bals[acc.id])}
                                         {acc.marketValue && acc.marketValue !== stats.bals[acc.id] && (
                                             <span className={acc.marketValue > stats.bals[acc.id] ? 'text-emerald-500' : 'text-rose-500'}>
-                                                ({acc.marketValue > stats.bals[acc.id] ? '+' : ''}{safeNum(acc.marketValue - stats.bals[acc.id])})
+                                                ({!isPrivacyMode && acc.marketValue > stats.bals[acc.id] ? '+' : ''}{fmt(acc.marketValue - stats.bals[acc.id])})
+                                            </span>
+                                        )}
+                                        {Array.isArray(acc.holdings) && acc.holdings.length > 0 && (
+                                            <span className="text-[10px] bg-indigo-50 text-indigo-600 px-1.5 py-0.5 rounded font-bold">
+                                                {acc.holdings.length} 檔持股
                                             </span>
                                         )}
                                     </span>
-                                    <button onClick={(e)=>{ e.stopPropagation(); setEditTarget(acc); setHoldingForm(acc.holdings || []); setNewMarketValue(acc.marketValue || ''); setModal('market'); }} className="text-rose-500 font-bold bg-rose-50 px-2 py-1 rounded hover:bg-rose-100 transition-colors">調整市值</button>
+                                    <button onClick={(e)=>{ e.stopPropagation(); setEditTarget(acc); setHoldingForm(normalizeHoldings(acc.holdings || [])); setNewMarketValue(acc.marketValue || ''); setModal('market'); }} className="text-rose-500 font-bold bg-rose-50 px-2 py-1 rounded hover:bg-rose-100 transition-colors shrink-0">管理持倉</button>
                                 </div>
                             )}
                         </div> 
@@ -338,7 +384,7 @@ export const AssetsTab = ({
                                             </div>
                                         </div>
                                         <p className={`text-2xl font-black tabular-nums ml-10 ${isDebt && bal < 0 ? 'text-stone-600' : 'text-stone-500'}`}>
-                                            {isDebt && bal < 0 ? '-' : ''}${safeNum(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
+                                            {!isPrivacyMode && isDebt && bal < 0 ? '-' : ''}${fmt(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
                                         </p>
                                     </div>
                                 );

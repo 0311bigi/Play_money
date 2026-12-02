@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useState, useMemo } from 'react';
 import { Icon } from '../components/Icon';
-import { safeNum, getDayOfWeek } from '../utils';
+import { safeNum, maskAmt, getDayOfWeek } from '../utils';
 import { getBaseAmt } from '../hooks/useLedgerStats';
 import { OFFSET_ACCOUNT_ID } from '../constants';
 
@@ -9,19 +9,127 @@ export const HomeTab = ({
     homeFilter, setHomeFilter,
     transactions, currentBook, accounts, exchangeRates,
     stats, monthlyBudget, groupedTransactions,
-    openTxModal, deleteData, getCategoryIcon, handleUndoRepayment
+    openTxModal, deleteData, getCategoryIcon, handleUndoRepayment,
+    isPrivacyMode
 }) => {
+    const [searchQuery, setSearchQuery] = useState('');
+    const trimmedQuery = searchQuery.trim();
+    const isSearching = trimmedQuery.length > 0;
+    const fmt = (val) => maskAmt(val, isPrivacyMode);
+
+    const searchResult = useMemo(() => {
+        if (!isSearching) return null;
+        const q = trimmedQuery.toLowerCase();
+        const bookTxs = transactions.filter(t => (t.bookId || 'main') === currentBook.id);
+
+        const matched = bookTxs.filter(tx => {
+            const fromAcc = accounts.find(a => a.id === tx.accountId);
+            const toAcc = accounts.find(a => a.id === tx.toAccountId);
+
+            if (homeFilter === 'inout' && tx.type !== 'expense' && tx.type !== 'income') return false;
+            if (homeFilter === 'invest') {
+                if (tx.type === 'transfer') {
+                    if (!((fromAcc && fromAcc.type === 'invest') || (toAcc && toAcc.type === 'invest'))) return false;
+                } else if (!((tx.category && tx.category.includes('投資')) || (fromAcc && fromAcc.type === 'invest'))) {
+                    return false;
+                }
+            }
+            if (homeFilter === 'transfer') {
+                if (tx.type !== 'transfer') return false;
+                const isInvest = (fromAcc && fromAcc.type === 'invest') || (toAcc && toAcc.type === 'invest');
+                if (isInvest) return false;
+            }
+
+            const haystack = [
+                tx.note,
+                tx.category,
+                tx.subCategory,
+                tx.debtor,
+                tx.date,
+                tx.stockTrade?.symbol,
+                fromAcc?.name,
+                toAcc?.name
+            ].filter(Boolean).join(' ').toLowerCase();
+
+            return haystack.includes(q);
+        });
+
+        let totalInc = 0;
+        let totalExp = 0;
+        const groups = {};
+        matched.forEach(tx => {
+            const baseAmt = getBaseAmt(tx, accounts, exchangeRates);
+            if (tx.type === 'income') totalInc += baseAmt;
+            if (tx.type === 'expense') totalExp += baseAmt;
+            if (!groups[tx.date]) groups[tx.date] = [];
+            groups[tx.date].push(tx);
+        });
+
+        return {
+            count: matched.length,
+            totalInc,
+            totalExp,
+            grouped: Object.entries(groups).sort((a, b) => b[0].localeCompare(a[0]))
+        };
+    }, [isSearching, trimmedQuery, transactions, currentBook.id, accounts, exchangeRates, homeFilter]);
+
+    const displayGroups = isSearching ? searchResult.grouped : groupedTransactions;
+
     return (
-        <div className="animate-in space-y-6">
-            {/* 月份切換 */}
-            <div className="flex items-center justify-between bg-white rounded-xl p-2 shadow-sm border border-stone-200">
-                <button onClick={()=>changeMonthStep(-1)} className="p-2 hover:bg-stone-50 rounded-lg text-stone-400"><Icon name="chevron-left"/></button>
-                <div className="text-center font-bold text-stone-800 text-lg">{currentLedgerMonth.replace('-','年 ')}月</div>
-                <button onClick={()=>changeMonthStep(1)} className="p-2 hover:bg-stone-50 rounded-lg text-stone-400"><Icon name="chevron-right"/></button>
+        <div className="animate-in space-y-4">
+            {/* 月份切換 + 跨月搜尋列 */}
+            {!isSearching && (
+                <div className="flex items-center justify-between bg-white rounded-xl p-2 shadow-sm border border-stone-200">
+                    <button onClick={()=>changeMonthStep(-1)} className="p-2 hover:bg-stone-50 rounded-lg text-stone-400"><Icon name="chevron-left"/></button>
+                    <div className="text-center font-bold text-stone-800 text-lg">{currentLedgerMonth.replace('-','年 ')}月</div>
+                    <button onClick={()=>changeMonthStep(1)} className="p-2 hover:bg-stone-50 rounded-lg text-stone-400"><Icon name="chevron-right"/></button>
+                </div>
+            )}
+
+            <div className="relative">
+                <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 pointer-events-none">
+                    <Icon name="search" size={16}/>
+                </span>
+                <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={e => setSearchQuery(e.target.value)}
+                    placeholder="跨月搜尋備註、類別、對象或股票代號..."
+                    className="w-full pl-10 pr-10 py-2.5 bg-white border border-stone-200 rounded-xl text-sm font-medium text-stone-700 placeholder-stone-400 shadow-sm outline-none focus:border-rose-400 focus:ring-2 focus:ring-rose-100 transition-all"
+                />
+                {isSearching && (
+                    <button
+                        onClick={() => setSearchQuery('')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-stone-400 hover:text-stone-600 rounded-full hover:bg-stone-100"
+                        aria-label="清除搜尋"
+                    >
+                        <Icon name="x" size={16}/>
+                    </button>
+                )}
             </div>
             
-            {/* 漸層總覽卡片 */}
-            {(() => {
+            {/* 漸層總覽卡片 / 跨月搜尋摘要卡片 */}
+            {isSearching ? (
+                <div className="rounded-xl p-5 text-white shadow-lg bg-gradient-to-br from-stone-700 to-stone-900 transition-all duration-300">
+                    <div className="flex items-center justify-between mb-1">
+                        <p className="text-white/75 text-xs font-bold">跨月搜尋結果：「{trimmedQuery}」</p>
+                        <span className="text-xs bg-white/15 px-2 py-0.5 rounded-full font-bold tabular-nums">共 {searchResult.count} 筆</span>
+                    </div>
+                    <h2 className="text-3xl font-black tabular-nums mt-1">
+                        {isPrivacyMode ? '$****' : `${searchResult.totalInc - searchResult.totalExp < 0 ? '-' : ''}$${safeNum(Math.abs(searchResult.totalInc - searchResult.totalExp))}`}
+                    </h2>
+                    <div className="flex gap-3 mt-4">
+                        <div className="flex-1 p-2.5 bg-white/10 rounded-lg">
+                            <p className="text-[11px] text-white/70">合計收入</p>
+                            <p className="font-bold text-emerald-300 tabular-nums">+${fmt(searchResult.totalInc)}</p>
+                        </div>
+                        <div className="flex-1 p-2.5 bg-white/10 rounded-lg">
+                            <p className="text-[11px] text-white/70">合計支出</p>
+                            <p className="font-bold text-rose-300 tabular-nums">-${fmt(searchResult.totalExp)}</p>
+                        </div>
+                    </div>
+                </div>
+            ) : (() => {
                 if (homeFilter === 'all' || homeFilter === 'inout') {
                     const [y, m] = currentLedgerMonth.split('-').map(Number);
                     const lmDate = new Date(y, m - 2, 1);
@@ -37,15 +145,17 @@ export const HomeTab = ({
                     const baseQuota = lastMonthInc > 0 ? lastMonthInc : monthlyBudget;
                     const realRemaining = baseQuota - stats.exp;
                     const isWarning = realRemaining < 0;
-                    const insightText = isWarning ? `透支 $${safeNum(Math.abs(realRemaining))} (已超上月總收入)` : `安全餘額 $${safeNum(realRemaining)}`;
+                    const insightText = isWarning
+                        ? `透支 $${fmt(Math.abs(realRemaining))} (已超上月總收入)`
+                        : `安全餘額 $${fmt(realRemaining)}`;
                     
                     return (
                         <div className="rounded-xl p-6 text-white shadow-lg relative overflow-hidden bg-gradient-to-br from-orange-400 to-rose-600 transition-all duration-300">
                             <p className="text-white/80 text-xs mb-1">本月帳面結餘</p>
-                            <h2 className="text-4xl font-black tabular-nums">${safeNum(stats.inc - stats.exp)}</h2>
+                            <h2 className="text-4xl font-black tabular-nums">${fmt(stats.inc - stats.exp)}</h2>
                             <div className="flex gap-4 mt-6">
-                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">收入</p><p className="font-bold text-white">+${safeNum(stats.inc)}</p></div>
-                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">支出</p><p className="font-bold text-white">-${safeNum(stats.exp)}</p></div>
+                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">收入</p><p className="font-bold text-white">+${fmt(stats.inc)}</p></div>
+                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">支出</p><p className="font-bold text-white">-${fmt(stats.exp)}</p></div>
                             </div>
                             <div className="mt-4 bg-white p-2 rounded-lg text-xs flex items-center gap-2 font-bold text-stone-700 shadow-sm">
                                 <Icon name={isWarning ? "alert-triangle" : "thumbs-up"} size={14} className={isWarning ? "text-rose-500" : "text-emerald-500"}/> 
@@ -55,7 +165,7 @@ export const HomeTab = ({
                     );
                 } else if (homeFilter === 'invest') {
                     let investIn = 0; let investOut = 0;
-                    groupedTransactions.forEach(([_, txs]) => {
+                    groupedTransactions.forEach(([, txs]) => {
                         txs.forEach(tx => {
                             const baseAmt = getBaseAmt(tx, accounts, exchangeRates);
                             if (tx.type === 'expense') investIn += baseAmt;
@@ -73,22 +183,22 @@ export const HomeTab = ({
                     return (
                         <div className="rounded-xl p-6 text-white shadow-lg relative overflow-hidden bg-gradient-to-br from-indigo-500 to-purple-600 transition-all duration-300">
                             <p className="text-white/80 text-xs mb-1">本月淨投入</p>
-                            <h2 className="text-4xl font-black tabular-nums">${safeNum(investIn - investOut)}</h2>
+                            <h2 className="text-4xl font-black tabular-nums">${fmt(investIn - investOut)}</h2>
                             <div className="flex gap-4 mt-6">
-                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">轉入 / 買進</p><p className="font-bold text-white">+${safeNum(investIn)}</p></div>
-                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">轉出 / 收益</p><p className="font-bold text-white">-${safeNum(investOut)}</p></div>
+                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">轉入 / 買進</p><p className="font-bold text-white">+${fmt(investIn)}</p></div>
+                                <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">轉出 / 收益</p><p className="font-bold text-white">-${fmt(investOut)}</p></div>
                             </div>
                         </div>
                     );
                 } else if (homeFilter === 'transfer') {
                     let transferTotal = 0; let count = 0;
-                    groupedTransactions.forEach(([_, txs]) => {
+                    groupedTransactions.forEach(([, txs]) => {
                         txs.forEach(tx => { transferTotal += getBaseAmt(tx, accounts, exchangeRates); count++; });
                     });
                     return (
                         <div className="rounded-xl p-6 text-white shadow-lg relative overflow-hidden bg-gradient-to-br from-slate-400 to-slate-600 transition-all duration-300">
                             <p className="text-white/80 text-xs mb-1">本月轉帳總額</p>
-                            <h2 className="text-4xl font-black tabular-nums">${safeNum(transferTotal)}</h2>
+                            <h2 className="text-4xl font-black tabular-nums">${fmt(transferTotal)}</h2>
                             <div className="mt-6 flex justify-between items-center text-sm bg-white/20 p-3 rounded-lg backdrop-blur-sm">
                                 <span className="font-bold text-white">共 {count} 筆純轉帳紀錄</span>
                             </div>
@@ -108,11 +218,13 @@ export const HomeTab = ({
             
             {/* 每日交易列表 */}
             <div className="space-y-4">
-                {groupedTransactions.length === 0 ? (
-                    <div className="text-center py-16 text-stone-400 text-sm border-2 border-dashed border-stone-200 rounded-xl bg-white">本月尚無紀錄</div> 
+                {displayGroups.length === 0 ? (
+                    <div className="text-center py-16 text-stone-400 text-sm border-2 border-dashed border-stone-200 rounded-xl bg-white">
+                        {isSearching ? `找不到符合「${trimmedQuery}」的交易紀錄` : '本月尚無紀錄'}
+                    </div> 
                 ) : (
                     <React.Fragment>
-                        {groupedTransactions.map(([date, txs]) => {
+                        {displayGroups.map(([date, txs]) => {
                             let dailyExp = 0; let dailyInc = 0;
                             txs.forEach(t => {
                                 const amt = getBaseAmt(t, accounts, exchangeRates);
@@ -127,8 +239,8 @@ export const HomeTab = ({
                                             <span className="text-sm font-bold text-stone-400">{getDayOfWeek(date)}</span>
                                         </div>
                                         <div className="text-xs font-bold flex gap-3">
-                                            {dailyInc > 0 && <span className="text-emerald-500">收入: {safeNum(dailyInc)}</span>}
-                                            {dailyExp > 0 && <span className="text-stone-500">支出: {safeNum(dailyExp)}</span>}
+                                            {dailyInc > 0 && <span className="text-emerald-500">收入: {fmt(dailyInc)}</span>}
+                                            {dailyExp > 0 && <span className="text-stone-500">支出: {fmt(dailyExp)}</span>}
                                         </div>
                                     </div>
                                     
@@ -157,7 +269,7 @@ export const HomeTab = ({
                                                             <Icon name={getCategoryIcon(tx.category, tx.type)} size={22}/>
                                                         </div>
                                                         <div className="min-w-0">
-                                                            <div className="flex items-center gap-2 mb-0.5">
+                                                            <div className="flex items-center gap-2 mb-0.5 flex-wrap">
                                                                 <p className="font-bold text-lg text-stone-800 truncate">
                                                                     {tx.type === 'advance' ? `代墊: ${tx.debtor}` : (tx.category || '未分類')}
                                                                     {tx.subCategory && <span className="text-sm font-bold text-stone-400 ml-1.5">({tx.subCategory})</span>}
@@ -165,6 +277,11 @@ export const HomeTab = ({
                                                                 {tx.type === 'advance' && <span className="text-[10px] bg-indigo-100 text-indigo-600 px-1.5 py-0.5 rounded font-bold shrink-0">代墊</span>}
                                                                 {tx.type === 'repayment' && <span className="text-[10px] bg-emerald-100 text-emerald-600 px-1.5 py-0.5 rounded font-bold shrink-0">收回代墊</span>}
                                                                 {tx.type === 'transfer' && <span className="text-[10px] bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded font-bold shrink-0">轉帳</span>}
+                                                                {tx.stockTrade && (
+                                                                    <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 tabular-nums ${tx.stockTrade.action === 'buy' ? 'bg-indigo-50 text-indigo-600 border border-indigo-100' : 'bg-amber-50 text-amber-700 border border-amber-100'}`}>
+                                                                        {tx.stockTrade.symbol} {tx.stockTrade.action === 'buy' ? '+' : '-'}{safeNum(tx.stockTrade.shares)}股
+                                                                    </span>
+                                                                )}
                                                             </div>
                                                             <p className="text-sm text-stone-500 truncate flex items-center gap-1.5">
                                                                 <span className="font-medium text-stone-400">{accName}</span>
@@ -176,9 +293,9 @@ export const HomeTab = ({
                                                     <div className="text-right shrink-0 ml-3 flex flex-col items-end justify-center">
                                                         <div className="text-right">
                                                             <p className={`text-xl font-black tabular-nums ${amountColor}`}>
-                                                                {sign}{safeNum(isForeign ? baseAmt : tx.amount)}
+                                                                {sign}{fmt(isForeign ? baseAmt : tx.amount)}
                                                             </p>
-                                                            {isForeign && <p className="text-[11px] text-stone-400 mt-0.5 font-bold">({acc.currency} {safeNum(tx.amount)})</p>}
+                                                            {isForeign && <p className="text-[11px] text-stone-400 mt-0.5 font-bold">({acc.currency} {fmt(tx.amount)})</p>}
                                                         </div>
                                                         
                                                         <div className="mt-1.5 flex items-center justify-end">

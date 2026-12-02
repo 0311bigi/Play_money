@@ -1,6 +1,5 @@
-import React from 'react';
 import { Icon } from '../components/Icon';
-import { safeNum, getLocalToday } from '../utils';
+import { maskAmt, getLocalToday } from '../utils';
 
 export const SettingsTab = ({
     monthlyBudget,
@@ -12,24 +11,26 @@ export const SettingsTab = ({
     handleImportClick,
     handleImportFile,
     fileInputRef,
-    isImporting
+    isImporting,
+    isPrivacyMode
 }) => {
     // 處理避免 undefined 的預設值
     const safeBudget = monthlyBudget ? parseFloat(monthlyBudget) : 0;
     const safeRetireAge = (retirement && retirement.retireAge) ? retirement.retireAge : 60;
     const safeRetireExpense = (retirement && retirement.monthlyExpense) ? parseFloat(retirement.monthlyExpense) : 30000;
+    const fmt = (val) => maskAmt(val, isPrivacyMode);
 
     return (
         <div className="space-y-4">
             <h2 className="text-xl font-bold text-stone-800">設定</h2>
             
             <button onClick={()=>setModal('budget')} className="w-full bg-white p-4 rounded-xl shadow-sm border border-stone-100 text-left font-bold flex justify-between items-center text-stone-700">
-                <div>月預算設定 <span className="text-xs text-stone-400 font-normal block">目前: ${safeNum(safeBudget)}</span></div>
+                <div>月預算設定 <span className="text-xs text-stone-400 font-normal block">目前: ${fmt(safeBudget)}</span></div>
                 <Icon name="chevron-right" className="text-stone-300"/>
             </button>
             
             <button onClick={()=>{setRetireForm(retirement || { currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2 }); setModal('retire')}} className="w-full bg-white p-4 rounded-xl shadow-sm border border-stone-100 text-left font-bold flex justify-between items-center text-stone-700">
-                <div>退休計畫 <span className="text-xs text-stone-400 font-normal block">{safeRetireAge}歲退休 / 月花費${safeNum(safeRetireExpense)}</span></div>
+                <div>退休計畫 <span className="text-xs text-stone-400 font-normal block">{safeRetireAge}歲退休 / 月花費${fmt(safeRetireExpense)}</span></div>
                 <Icon name="chevron-right" className="text-stone-300"/>
             </button>
             

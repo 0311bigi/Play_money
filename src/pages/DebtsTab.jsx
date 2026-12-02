@@ -1,6 +1,4 @@
-import React from 'react';
-import { Icon } from '../components/Icon'; // 多了 ../components/
-import { safeNum, getLocalToday } from '../utils';
+import { maskAmt, getLocalToday } from '../utils';
 
 export const DebtsTab = ({
     stats,
@@ -9,14 +7,16 @@ export const DebtsTab = ({
     setSettleTargetTx,
     setSettleDate,
     setModal,
-    handleVoidAdvance
+    handleVoidAdvance,
+    isPrivacyMode
 }) => {
+    const fmt = (val) => maskAmt(val, isPrivacyMode);
     return (
         <div className="animate-in space-y-4">
             <h2 className="text-xl font-bold px-1 text-stone-800">代墊與待收</h2>
             <div className="bg-teal-600 rounded-xl p-6 text-white shadow-md">
                 <p className="text-xs opacity-80 font-bold uppercase tracking-widest mb-1">待收總額</p>
-                <h2 className="text-4xl font-black tabular-nums">${safeNum(stats.debt)}</h2>
+                <h2 className="text-4xl font-black tabular-nums">${fmt(stats.debt)}</h2>
             </div>
             <div className="space-y-3">
                 {transactions.filter(t => t.type === 'advance' && getRemainingDebt(t.id) > 1).map(tx => (
@@ -26,7 +26,7 @@ export const DebtsTab = ({
                                 <span className="bg-teal-50 text-teal-700 px-2 py-0.5 rounded text-xs font-bold">對象: {tx.debtor}</span>
                                 <span className="text-xs text-stone-400 tabular-nums">{tx.date}</span>
                             </div>
-                            <p className="font-bold text-lg text-stone-800 tabular-nums">${safeNum(getRemainingDebt(tx.id))}</p>
+                            <p className="font-bold text-lg text-stone-800 tabular-nums">${fmt(getRemainingDebt(tx.id))}</p>
                             <p className="text-xs text-stone-500">{tx.note || '無備註'}</p>
                         </div>
                         <div className="flex flex-col gap-2">

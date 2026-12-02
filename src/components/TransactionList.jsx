@@ -1,6 +1,6 @@
 import React from 'react';
 import { Icon } from './Icon';
-import { getDayOfWeek, safeNum } from '../utils';
+import { getDayOfWeek, safeNum, maskAmt } from '../utils';
 
 export const TransactionList = ({
     accountDetailData,
@@ -9,8 +9,10 @@ export const TransactionList = ({
     toggleReconcile,
     getCategoryIcon,
     handleReorder,
-    deleteData
+    deleteData,
+    isPrivacyMode
 }) => {
+    const fmt = (val) => maskAmt(val, isPrivacyMode);
     return (
         <div className="space-y-2">
             <h3 className="text-xs font-bold text-stone-400 uppercase ml-1 mt-4">交易明細 (含餘額)</h3>
@@ -42,18 +44,25 @@ export const TransactionList = ({
                                                 )}
                                             </div>
                                             <div className="min-w-0 flex-1">
-                                                <p className="font-bold text-sm text-stone-800 truncate">
-                                                    {tx.type === 'advance' ? `代墊: ${tx.debtor}` : (tx.category || '未分類')}
-                                                    {tx.subCategory && <span className="text-xs text-stone-400 ml-1 font-normal">({tx.subCategory})</span>}
-                                                </p>
+                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                    <p className="font-bold text-sm text-stone-800 truncate">
+                                                        {tx.type === 'advance' ? `代墊: ${tx.debtor}` : (tx.category || '未分類')}
+                                                        {tx.subCategory && <span className="text-xs text-stone-400 ml-1 font-normal">({tx.subCategory})</span>}
+                                                    </p>
+                                                    {tx.stockTrade && (
+                                                        <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 tabular-nums ${tx.stockTrade.action === 'buy' ? 'bg-indigo-50 text-indigo-600 border border-indigo-100' : 'bg-amber-50 text-amber-700 border border-amber-100'}`}>
+                                                            {tx.stockTrade.symbol} {tx.stockTrade.action === 'buy' ? '+' : '-'}{safeNum(tx.stockTrade.shares)}股
+                                                        </span>
+                                                    )}
+                                                </div>
                                                 <p className="text-xs text-stone-500 truncate mt-0.5">{tx.note || '無備註'}</p>
                                             </div>
                                         </div>
                                         
                                         <div className="flex items-center gap-3 shrink-0 ml-2">
                                             <div className="text-right">
-                                                <p className={`font-bold tabular-nums ${tx.change > 0 ? 'text-emerald-600' : 'text-stone-800'}`}>{tx.change > 0 ? '+' : ''}{safeNum(tx.change)}</p>
-                                                <p className="text-[10px] text-stone-400 font-bold mt-0.5 tabular-nums">餘額: ${safeNum(tx.balanceSnapshot)}</p>
+                                                <p className={`font-bold tabular-nums ${tx.change > 0 ? 'text-emerald-600' : 'text-stone-800'}`}>{!isPrivacyMode && tx.change > 0 ? '+' : ''}{fmt(tx.change)}</p>
+                                                <p className="text-[10px] text-stone-400 font-bold mt-0.5 tabular-nums">餘額: ${fmt(tx.balanceSnapshot)}</p>
                                             </div>
 
                                             <div className="flex flex-col gap-1 pl-2 border-l border-stone-100">
