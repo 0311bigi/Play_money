@@ -84,9 +84,10 @@ export const normalizeHolding = (h = {}) => {
     const qty = parseFloat(h.qty) || 0;
     const rawPrice = parseFloat(h.price) || 0;
     const hasUnitPrice = h.unitPrice !== undefined && h.unitPrice !== '' && h.unitPrice !== null;
+    const rawDerivedUnit = qty > 0 && rawPrice > 0 ? (rawPrice / qty) : 0;
     const unitPrice = hasUnitPrice
         ? (parseFloat(h.unitPrice) || 0)
-        : (qty > 0 && rawPrice > 0 ? parseFloat((rawPrice / qty).toFixed(4)) : 0);
+        : (rawDerivedUnit > 0 ? parseFloat(rawDerivedUnit.toFixed(rawDerivedUnit < 10 ? 4 : 2)) : 0);
     const price = (qty > 0 && unitPrice > 0)
         ? parseFloat((qty * unitPrice).toFixed(2))
         : rawPrice;
@@ -214,4 +215,71 @@ export const revertStockTradeFromHoldings = (holdings = [], stockTrade = {}) => 
     }
 
     return { holdings: list, marketValue: calcHoldingsMarketValue(list) };
+};
+
+// 多帳戶代收代付自動平帳拆解演算法
+// 輸入：legs = [{ direction: 'in' | 'out', accountId, amount }]
+// 輸出：{ totalIn, totalOut, net, transfers: [{ fromAccountId, toAccountId, amount }], expenses: [{ accountId, amount }], incomes: [{ accountId, amount }] }
+export const decomposeSettlementLegs = (legs = []) => {
+    let totalIn = 0;
+    let totalOut = 0;
+    const order = [];
+    const deltaMap = {};
+
+    (legs || []).forEach(leg => {
+        const accId = leg.accountId;
+        const amt = parseFloat(leg.amount);
+        if (!accId || !Number.isFinite(amt) || amt <= 0) return;
+        const delta = leg.direction === 'in' ? amt : -amt;
+        if (leg.direction === 'in') totalIn += amt;
+        else totalOut += amt;
+        if (!(accId in deltaMap)) {
+            order.push(accId);
+            deltaMap[accId] = 0;
+        }
+        deltaMap[accId] = parseFloat((deltaMap[accId] + delta).toFixed(2));
+    });
+
+    const ins = [];
+    const outs = [];
+    order.forEach(accId => {
+        const d = deltaMap[accId];
+        if (d > 0.005) ins.push({ accountId: accId, rem: d });
+        else if (d < -0.005) outs.push({ accountId: accId, rem: parseFloat((-d).toFixed(2)) });
+    });
+
+    const transfers = [];
+    let i = 0;
+    let j = 0;
+    while (i < outs.length && j < ins.length) {
+        const matched = parseFloat(Math.min(outs[i].rem, ins[j].rem).toFixed(2));
+        if (matched > 0.005) {
+            transfers.push({
+                fromAccountId: outs[i].accountId,
+                toAccountId: ins[j].accountId,
+                amount: matched
+            });
+            outs[i].rem = parseFloat((outs[i].rem - matched).toFixed(2));
+            ins[j].rem = parseFloat((ins[j].rem - matched).toFixed(2));
+        }
+        if (outs[i].rem <= 0.005) i++;
+        if (ins[j].rem <= 0.005) j++;
+    }
+
+    const expenses = outs
+        .filter(o => o.rem > 0.005)
+        .map(o => ({ accountId: o.accountId, amount: o.rem }));
+    const incomes = ins
+        .filter(n => n.rem > 0.005)
+        .map(n => ({ accountId: n.accountId, amount: n.rem }));
+
+    const net = parseFloat((totalIn - totalOut).toFixed(2));
+    return {
+        totalIn: parseFloat(totalIn.toFixed(2)),
+        totalOut: parseFloat(totalOut.toFixed(2)),
+        net,
+        transfers,
+        expenses,
+        incomes
+    };
 };

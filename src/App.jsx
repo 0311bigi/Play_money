@@ -18,7 +18,7 @@ import { SettingsTab } from './pages/SettingsTab';
 import { AnalysisTab } from './pages/AnalysisTab';
 import { AssetsTab } from './pages/AssetsTab';
 import { HomeTab } from './pages/HomeTab';
-import { getLocalToday, getLocalMonth, addMonths, getDayOfWeek, safeNum, maskAmt, fetchLiveExchangeRates, normalizeHoldings, applyStockTradeToHoldings, revertStockTradeFromHoldings } from './utils';
+import { getLocalToday, getLocalMonth, addMonths, getDayOfWeek, safeNum, maskAmt, fetchLiveExchangeRates, normalizeHoldings, applyStockTradeToHoldings, revertStockTradeFromHoldings, decomposeSettlementLegs } from './utils';
 
 function App() {
     const [sdkReady, setSdkReady] = useState(false);
@@ -61,6 +61,10 @@ function App() {
     const [isAdvanceSplit, setIsAdvanceSplit] = useState(false);
     const [splitData, setSplitData] = useState({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
     const [stockForm, setStockForm] = useState({ enabled: false, symbol: '', shares: '' });
+    const [settlementLegs, setSettlementLegs] = useState([
+        { direction: 'in', accountId: '', amount: '' },
+        { direction: 'out', accountId: '', amount: '' }
+    ]);
     const [installment, setInstallment] = useState({ enabled:false, periods:3 });
     const [settleToAccount, setSettleToAccount] = useState('');
     const [settleDate, setSettleDate] = useState(getLocalToday());
@@ -377,7 +381,106 @@ function App() {
     }, [user, sdkReady]); 
 
     // 💡 關鍵修復：優先處理分期付款（包含新增與將舊交易修改為分期）
-    const handleTxSave = async () => { 
+    const handleTxSave = async () => {
+        if (!user) { alert('連線狀態異常，請重新整理網頁確保已登入！'); return; }
+
+        // 💡 多帳戶結算（代收代付自動平帳）
+        if (txForm.type === 'settlement') {
+            const validLegs = settlementLegs.filter(l => l.accountId && parseFloat(l.amount) > 0);
+            if (validLegs.length === 0) { alert('請至少輸入一筆有效的帳戶與金額'); return; }
+
+            const legCurrencies = new Set(validLegs.map(l => accounts.find(a => a.id === l.accountId)?.currency || 'TWD'));
+            if (legCurrencies.size > 1) { alert('結算模式目前僅支援相同幣別的帳戶'); return; }
+
+            const { transfers, expenses, incomes, net } = decomposeSettlementLegs(validLegs);
+            if (transfers.length === 0 && expenses.length === 0 && incomes.length === 0) {
+                alert('所有帳戶淨變動為 0，無需寫入紀錄');
+                return;
+            }
+
+            const netType = net < 0 ? 'expense' : 'income';
+            const catList = categories[netType] || [];
+            const resolvedCategory = catList.some(c => c.name === txForm.category)
+                ? txForm.category
+                : (catList[0]?.name || '未分類');
+            const resolvedSubCategory = catList.some(c => c.name === txForm.category) ? (txForm.subCategory || '') : '';
+            const notePrefix = txForm.note ? `${txForm.note} ` : '';
+            const getAccRate = (accId) => {
+                const a = accounts.find(x => x.id === accId);
+                return (a && a.currency !== 'TWD') ? (exchangeRates[a.currency] || 1) : 1;
+            };
+
+            setModal(null);
+            setEditingTx(null);
+            setSettlementLegs([
+                { direction: 'in', accountId: '', amount: '' },
+                { direction: 'out', accountId: '', amount: '' }
+            ]);
+
+            try {
+                const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+                const txCol = fbRef.current.collection(userRef, 'transactions');
+                const batch = fbRef.current.writeBatch(dbRef.current);
+                const nowTime = Date.now();
+                let seq = 0;
+
+                transfers.forEach(tr => {
+                    batch.set(fbRef.current.doc(txCol), {
+                        type: 'transfer',
+                        amount: tr.amount,
+                        category: '轉帳',
+                        subCategory: '',
+                        accountId: tr.fromAccountId,
+                        toAccountId: tr.toAccountId,
+                        date: txForm.date,
+                        bookId: currentBook.id,
+                        exchangeRate: getAccRate(tr.fromAccountId),
+                        note: `${notePrefix}(代收轉付過水)`,
+                        createdAt: new Date(nowTime + seq * 200).toISOString()
+                    });
+                    seq++;
+                });
+
+                expenses.forEach(ex => {
+                    batch.set(fbRef.current.doc(txCol), {
+                        type: 'expense',
+                        amount: ex.amount,
+                        category: resolvedCategory,
+                        subCategory: resolvedSubCategory,
+                        accountId: ex.accountId,
+                        date: txForm.date,
+                        bookId: currentBook.id,
+                        exchangeRate: getAccRate(ex.accountId),
+                        note: txForm.note || '結算淨支出',
+                        createdAt: new Date(nowTime + seq * 200).toISOString()
+                    });
+                    seq++;
+                });
+
+                incomes.forEach(inc => {
+                    batch.set(fbRef.current.doc(txCol), {
+                        type: 'income',
+                        amount: inc.amount,
+                        category: resolvedCategory,
+                        subCategory: resolvedSubCategory,
+                        accountId: inc.accountId,
+                        date: txForm.date,
+                        bookId: currentBook.id,
+                        exchangeRate: getAccRate(inc.accountId),
+                        note: txForm.note || '結算淨收入',
+                        createdAt: new Date(nowTime + seq * 200).toISOString()
+                    });
+                    seq++;
+                });
+
+                await batch.commit();
+            } catch (e) {
+                console.error("結算儲存失敗詳情", e);
+                alert("結算儲存失敗: " + e.message);
+            }
+            return;
+        }
+
         let finalAmtStr = String(txForm.amount || '');
         try {
             const cleanStr = finalAmtStr.replace(/[+\-*/.]+$/, ''); 
@@ -389,7 +492,6 @@ function App() {
         
         const amt = parseFloat(finalAmtStr);
         if (!amt) { alert('請輸入金額或完成計算'); return; }
-        if (!user) { alert('連線狀態異常，請重新整理網頁確保已登入！'); return; }
 
         if (txForm.type === 'transfer') {
             if (!txForm.accountId || !txForm.toAccountId) { alert('請選擇轉出與轉入帳戶'); return; }
@@ -950,6 +1052,10 @@ function App() {
             setIsOffset(false); 
             setSplitData({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
             setStockForm({ enabled: false, symbol: '', shares: '' });
+            setSettlementLegs([
+                { direction: 'in', accountId: '', amount: '' },
+                { direction: 'out', accountId: '', amount: '' }
+            ]);
             setInstallment({ enabled: false, periods: 3 });
         } else {
             setEditingTx(null);
@@ -970,6 +1076,10 @@ function App() {
             setIsOffset(false); 
             setSplitData({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
             setStockForm({ enabled: false, symbol: '', shares: '' });
+            setSettlementLegs([
+                { direction: 'in', accountId: '', amount: '' },
+                { direction: 'out', accountId: '', amount: '' }
+            ]);
             setInstallment({ enabled: false, periods: 3 });
         }
         setModal('tx');
@@ -1352,6 +1462,7 @@ function App() {
                     installment={installment} setInstallment={setInstallment}
                     isAdvanceSplit={isAdvanceSplit} setIsAdvanceSplit={setIsAdvanceSplit} splitData={splitData} setSplitData={setSplitData}
                     stockForm={stockForm} setStockForm={setStockForm}
+                    settlementLegs={settlementLegs} setSettlementLegs={setSettlementLegs}
                     updateAdvanceRow={updateAdvanceRow} removeAdvanceRow={removeAdvanceRow} addAdvanceRow={addAdvanceRow}
                     handleTxSave={handleTxSave}
                     setModal={setModal} setEditingCategory={setEditingCategory} setEditingCategoryType={setEditingCategoryType}

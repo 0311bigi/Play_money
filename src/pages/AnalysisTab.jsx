@@ -14,16 +14,31 @@ export const AnalysisTab = ({
     isPrivacyMode
 }) => {
     const [selectedTrendIdx, setSelectedTrendIdx] = useState(5);
+    const [trendView, setTrendView] = useState('savings'); // 'savings' | 'inout'
     const fmt = (val) => maskAmt(val, isPrivacyMode);
+
+    const summary = analysisData.summary || {
+        income: 0, expense: 0, savings: 0, savingRate: null,
+        prevSavings: 0, savingsDiff: 0, hasPrevData: false,
+        investNet: 0, totalAsset: 0, investUnrealized: 0
+    };
+    const periodLabel = analysisMode === 'year' ? '本年' : '本月';
+    const prevLabel = analysisMode === 'year' ? '去年' : '上月';
+
     const activeIdx = Math.min(selectedTrendIdx, Math.max(0, trendData.length - 1));
     const selectedTrend = trendData[activeIdx] || { month: '', label: '', income: 0, expense: 0 };
     const selectedNet = selectedTrend.income - selectedTrend.expense;
     const selectedSavingRate = selectedTrend.income > 0 ? Math.round((selectedNet / selectedTrend.income) * 100) : null;
 
+    const sixMonthTotalSavings = trendData.reduce((s, d) => s + (d.income - d.expense), 0);
+    const sixMonthAvgSavings = trendData.length > 0 ? sixMonthTotalSavings / trendData.length : 0;
+
     return (
         <div className="animate-in space-y-4">
-            <h2 className="text-xl font-bold text-stone-800 px-1">收支分析</h2>
-            <div className="bg-white rounded-xl p-4 shadow-sm border border-stone-100 space-y-3">
+            <h2 className="text-xl font-bold text-stone-800 px-1">收支與儲蓄分析</h2>
+
+            {/* 月/年切換 */}
+            <div className="bg-white rounded-xl p-3 shadow-sm border border-stone-100 space-y-2.5">
                 <div className="flex justify-between items-center bg-stone-50 rounded-lg p-1">
                     <button onClick={()=>changeMonthStep(analysisMode === 'year' ? -12 : -1)} className="p-2 text-stone-400"><Icon name="chevron-left"/></button>
                     <div className="relative">
@@ -33,14 +48,197 @@ export const AnalysisTab = ({
                     <button onClick={()=>changeMonthStep(analysisMode === 'year' ? 12 : 1)} className="p-2 text-stone-400"><Icon name="chevron-right"/></button>
                 </div>
                 <div className="flex bg-stone-100 p-1 rounded-lg">
-                    <button onClick={()=>setAnalysisType('expense')} className={`flex-1 py-2 text-sm font-bold rounded-md ${analysisType==='expense'?'bg-white text-rose-500 shadow':'text-stone-400'}`}>支出</button>
-                    <button onClick={()=>setAnalysisType('income')} className={`flex-1 py-2 text-sm font-bold rounded-md ${analysisType==='income'?'bg-white text-emerald-500 shadow':'text-stone-400'}`}>收入</button>
+                    <button onClick={()=>setAnalysisMode('month')} className={`flex-1 py-1.5 text-sm font-bold rounded-md transition-colors ${analysisMode==='month'?'bg-white text-stone-800 shadow':'text-stone-400'}`}>月報表</button>
+                    <button onClick={()=>setAnalysisMode('year')} className={`flex-1 py-1.5 text-sm font-bold rounded-md transition-colors ${analysisMode==='year'?'bg-white text-stone-800 shadow':'text-stone-400'}`}>年報表</button>
                 </div>
+            </div>
+
+            {/* 核心儲蓄與資產成長摘要卡 */}
+            <div className={`rounded-2xl p-5 text-white shadow-lg relative overflow-hidden ${summary.savings >= 0 ? 'bg-gradient-to-br from-stone-800 via-stone-800 to-emerald-950' : 'bg-gradient-to-br from-stone-800 via-stone-800 to-rose-950'}`}>
+                <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-bold text-white/70">{periodLabel}淨儲蓄（實際存下）</span>
+                    {summary.savingRate !== null && (
+                        <span className={`text-xs font-black px-2.5 py-0.5 rounded-full tabular-nums ${summary.savingRate >= 30 ? 'bg-emerald-500/25 text-emerald-300' : summary.savingRate >= 0 ? 'bg-amber-500/25 text-amber-300' : 'bg-rose-500/25 text-rose-300'}`}>
+                            儲蓄率 {summary.savingRate.toFixed(1)}%
+                        </span>
+                    )}
+                </div>
+
+                <div className="flex items-baseline gap-2.5 flex-wrap">
+                    <h2 className={`text-3xl sm:text-4xl font-black tabular-nums ${summary.savings >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                        {isPrivacyMode ? '$****' : `${summary.savings >= 0 ? '+' : '-'}$${fmt(Math.abs(summary.savings))}`}
+                    </h2>
+                    {summary.hasPrevData && (
+                        <span className={`text-xs font-bold px-2 py-0.5 rounded-md tabular-nums ${summary.savingsDiff >= 0 ? 'bg-emerald-500/20 text-emerald-200' : 'bg-rose-500/20 text-rose-200'}`}>
+                            較{prevLabel} {isPrivacyMode ? '****' : `${summary.savingsDiff >= 0 ? '+' : '-'}$${fmt(Math.abs(summary.savingsDiff))}`}
+                        </span>
+                    )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 mt-4">
+                    <div className="bg-white/10 rounded-xl p-2.5">
+                        <p className="text-[10px] text-white/60 font-bold">{periodLabel}收入</p>
+                        <p className="text-sm font-black text-emerald-300 tabular-nums mt-0.5">+${fmt(summary.income)}</p>
+                    </div>
+                    <div className="bg-white/10 rounded-xl p-2.5">
+                        <p className="text-[10px] text-white/60 font-bold">{periodLabel}支出</p>
+                        <p className="text-sm font-black text-rose-300 tabular-nums mt-0.5">-${fmt(summary.expense)}</p>
+                    </div>
+                    <div className="bg-white/10 rounded-xl p-2.5">
+                        <p className="text-[10px] text-white/60 font-bold">{periodLabel}淨投資</p>
+                        <p className="text-sm font-black text-indigo-300 tabular-nums mt-0.5">
+                            {isPrivacyMode ? '$****' : `${summary.investNet >= 0 ? '+' : '-'}$${fmt(Math.abs(summary.investNet))}`}
+                        </p>
+                    </div>
+                </div>
+
+                <div className="mt-3 pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-white/70 font-bold tabular-nums">
+                        目前總資產 <b className="text-white">${fmt(summary.totalAsset)}</b>
+                    </span>
+                    <span className={`font-bold tabular-nums ${summary.investUnrealized >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                        投資市值損益 {isPrivacyMode ? '$****' : `${summary.investUnrealized >= 0 ? '+' : '-'}$${fmt(Math.abs(summary.investUnrealized))}`}
+                    </span>
+                </div>
+            </div>
+
+            {/* 近 6 個月趨勢（支援「每月淨存」與「收支對比」雙視角 + 手機點擊看數字） */}
+            <div className="bg-white rounded-xl p-5 shadow-sm border border-stone-100">
+                <div className="flex items-center justify-between gap-2 mb-3">
+                    <h3 className="font-bold text-stone-700 text-sm flex items-center gap-1.5">
+                        <Icon name="bar-chart-2" size={16} className="text-stone-400"/> 近 6 個月趨勢
+                    </h3>
+                    <div className="flex bg-stone-100 p-0.5 rounded-lg text-[11px] font-bold">
+                        <button
+                            type="button"
+                            onClick={() => setTrendView('savings')}
+                            className={`px-2.5 py-1 rounded-md transition-colors ${trendView === 'savings' ? 'bg-white text-stone-800 shadow-sm' : 'text-stone-400'}`}
+                        >
+                            每月淨存
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setTrendView('inout')}
+                            className={`px-2.5 py-1 rounded-md transition-colors ${trendView === 'inout' ? 'bg-white text-stone-800 shadow-sm' : 'text-stone-400'}`}
+                        >
+                            收支對比
+                        </button>
+                    </div>
+                </div>
+
+                {/* 選中月份明細列 */}
+                <div className="grid grid-cols-3 gap-2 mb-4 p-3 rounded-xl bg-stone-50 border border-stone-100 text-center">
+                    <div>
+                        <p className="text-[10px] text-stone-400 font-bold">{selectedTrend.month ? selectedTrend.month.replace('-', '/') : ''} 收入</p>
+                        <p className="text-sm font-black text-emerald-600 tabular-nums mt-0.5">+${fmt(selectedTrend.income)}</p>
+                    </div>
+                    <div>
+                        <p className="text-[10px] text-stone-400 font-bold">支出</p>
+                        <p className="text-sm font-black text-rose-500 tabular-nums mt-0.5">-${fmt(selectedTrend.expense)}</p>
+                    </div>
+                    <div>
+                        <p className="text-[10px] text-stone-400 font-bold">
+                            淨存{selectedSavingRate !== null ? ` (${selectedSavingRate}%)` : ''}
+                        </p>
+                        <p className={`text-sm font-black tabular-nums mt-0.5 ${selectedNet >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                            {isPrivacyMode ? '$****' : `${selectedNet < 0 ? '-' : '+'}$${fmt(Math.abs(selectedNet))}`}
+                        </p>
+                    </div>
+                </div>
+
+                {trendView === 'savings' ? (
+                    <React.Fragment>
+                        <div className="h-36 flex items-end gap-2 justify-between px-1">
+                            {(() => {
+                                const maxAbsNet = Math.max(...trendData.map(x => Math.abs(x.income - x.expense))) || 1;
+                                return trendData.map((d, i) => {
+                                    const net = d.income - d.expense;
+                                    const barH = Math.max(6, (Math.abs(net) / maxAbsNet) * 100);
+                                    const isSelected = i === activeIdx;
+                                    const isPos = net >= 0;
+                                    const shortVal = isPrivacyMode
+                                        ? '••'
+                                        : (Math.abs(net) >= 10000
+                                            ? `${isPos ? '+' : '-'}${(Math.abs(net) / 10000).toFixed(1)}萬`
+                                            : `${isPos ? '+' : '-'}${Math.round(Math.abs(net) / 1000)}k`);
+                                    return (
+                                        <button
+                                            key={d.month || i}
+                                            type="button"
+                                            onClick={() => setSelectedTrendIdx(i)}
+                                            className={`flex flex-col items-center gap-1.5 flex-1 py-1.5 rounded-xl transition-all cursor-pointer ${isSelected ? 'bg-stone-100 ring-1 ring-stone-200' : 'hover:bg-stone-50'}`}
+                                        >
+                                            <span className={`text-[10px] font-black tabular-nums ${isPos ? 'text-emerald-600' : 'text-rose-500'}`}>
+                                                {shortVal}
+                                            </span>
+                                            <div className="w-full flex items-end justify-center h-24">
+                                                <div
+                                                    style={{ height: `${barH}%` }}
+                                                    className={`w-6 sm:w-8 rounded-t-md transition-opacity ${isPos ? 'bg-emerald-400' : 'bg-rose-400'} ${isSelected ? 'opacity-100' : 'opacity-50'}`}
+                                                ></div>
+                                            </div>
+                                            <span className={`text-[11px] font-bold ${isSelected ? 'text-stone-800' : 'text-stone-400'}`}>{d.label}</span>
+                                        </button>
+                                    );
+                                });
+                            })()}
+                        </div>
+                        <div className="mt-3 pt-3 border-t border-stone-100 flex justify-between text-xs font-bold text-stone-500 tabular-nums">
+                            <span>
+                                6 個月累計淨存：
+                                <b className={sixMonthTotalSavings >= 0 ? 'text-emerald-600' : 'text-rose-500'}>
+                                    {isPrivacyMode ? '$****' : `${sixMonthTotalSavings >= 0 ? '+' : '-'}$${fmt(Math.abs(sixMonthTotalSavings))}`}
+                                </b>
+                            </span>
+                            <span>
+                                月均：
+                                <b className="text-stone-700">
+                                    {isPrivacyMode ? '$****' : `${sixMonthAvgSavings >= 0 ? '+' : '-'}$${fmt(Math.round(Math.abs(sixMonthAvgSavings)))}`}
+                                </b>
+                            </span>
+                        </div>
+                    </React.Fragment>
+                ) : (
+                    <React.Fragment>
+                        <div className="h-36 flex items-end gap-2 justify-between px-1">
+                            {(() => {
+                                const maxVal = Math.max(...trendData.map(x => Math.max(x.income, x.expense))) || 1;
+                                return trendData.map((d, i) => {
+                                    const hInc = Math.max(3, (d.income / maxVal) * 100);
+                                    const hExp = Math.max(3, (d.expense / maxVal) * 100);
+                                    const isSelected = i === activeIdx;
+                                    return (
+                                        <button
+                                            key={d.month || i}
+                                            type="button"
+                                            onClick={() => setSelectedTrendIdx(i)}
+                                            className={`flex flex-col items-center gap-2 flex-1 py-1.5 rounded-xl transition-all cursor-pointer ${isSelected ? 'bg-stone-100 ring-1 ring-stone-200' : 'hover:bg-stone-50'}`}
+                                        >
+                                            <div className="w-full flex items-end justify-center gap-1 h-28">
+                                                <div style={{height:`${hInc}%`}} className={`w-2.5 sm:w-3.5 bg-emerald-400 rounded-t-sm transition-opacity ${isSelected ? 'opacity-100' : 'opacity-45'}`}></div>
+                                                <div style={{height:`${hExp}%`}} className={`w-2.5 sm:w-3.5 bg-rose-400 rounded-t-sm transition-opacity ${isSelected ? 'opacity-100' : 'opacity-45'}`}></div>
+                                            </div>
+                                            <span className={`text-[11px] font-bold ${isSelected ? 'text-stone-800' : 'text-stone-400'}`}>{d.label}</span>
+                                        </button>
+                                    );
+                                });
+                            })()}
+                        </div>
+                        <div className="flex justify-center gap-4 mt-3 text-[10px] text-stone-400">
+                            <div className="flex items-center gap-1"><div className="w-2 h-2 bg-emerald-400 rounded-full"></div>收入</div>
+                            <div className="flex items-center gap-1"><div className="w-2 h-2 bg-rose-400 rounded-full"></div>支出</div>
+                        </div>
+                    </React.Fragment>
+                )}
+            </div>
+
+            {/* 類別佔比圓餅圖與展開明細 */}
+            <div className="bg-white rounded-xl p-4 shadow-sm border border-stone-100 space-y-3">
                 <div className="flex bg-stone-100 p-1 rounded-lg">
-                    <button onClick={()=>setAnalysisMode('month')} className={`flex-1 py-2 text-sm font-bold rounded-md ${analysisMode==='month'?'bg-white text-stone-800 shadow':'text-stone-400'}`}>月報表</button>
-                    <button onClick={()=>setAnalysisMode('year')} className={`flex-1 py-2 text-sm font-bold rounded-md ${analysisMode==='year'?'bg-white text-stone-800 shadow':'text-stone-400'}`}>年報表</button>
+                    <button onClick={()=>setAnalysisType('expense')} className={`flex-1 py-2 text-sm font-bold rounded-md ${analysisType==='expense'?'bg-white text-rose-500 shadow':'text-stone-400'}`}>支出明細佔比</button>
+                    <button onClick={()=>setAnalysisType('income')} className={`flex-1 py-2 text-sm font-bold rounded-md ${analysisType==='income'?'bg-white text-emerald-500 shadow':'text-stone-400'}`}>收入明細佔比</button>
                 </div>
-                <div className="bg-white rounded-xl p-6 shadow-sm border border-stone-100 flex flex-col items-center">
+                <div className="bg-white rounded-xl p-4 flex flex-col items-center">
                     <div className="relative h-48 w-48 mb-4">
                         <svg viewBox="0 0 100 100" className="transform -rotate-90 w-full h-full">
                             {(() => {
@@ -119,64 +317,6 @@ export const AnalysisTab = ({
                             </div>
                         ))}
                         {analysisData.total === 0 && <p className="text-center text-stone-400 text-xs py-4">無紀錄</p>}
-                    </div>
-                </div>
-                
-                {/* 近 6 個月收支趨勢（點擊柱狀查看詳細數字，支援手機觸控） */}
-                <div className="bg-white rounded-xl p-5 shadow-sm border border-stone-100 mt-4">
-                    <div className="flex items-center justify-between mb-3">
-                        <h3 className="font-bold text-stone-700 text-sm flex items-center gap-2">
-                            <Icon name="bar-chart-2" size={16} className="text-stone-400"/> 近 6 個月收支趨勢
-                        </h3>
-                        <span className="text-[10px] text-stone-400 font-bold">點月份看明細</span>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2 mb-5 p-3 rounded-xl bg-stone-50 border border-stone-100 text-center">
-                        <div>
-                            <p className="text-[10px] text-stone-400 font-bold">{selectedTrend.month ? selectedTrend.month.replace('-', '/') : ''} 收入</p>
-                            <p className="text-sm font-black text-emerald-600 tabular-nums mt-0.5">+${fmt(selectedTrend.income)}</p>
-                        </div>
-                        <div>
-                            <p className="text-[10px] text-stone-400 font-bold">支出</p>
-                            <p className="text-sm font-black text-rose-500 tabular-nums mt-0.5">-${fmt(selectedTrend.expense)}</p>
-                        </div>
-                        <div>
-                            <p className="text-[10px] text-stone-400 font-bold">
-                                結餘{selectedSavingRate !== null ? ` (${selectedSavingRate}%)` : ''}
-                            </p>
-                            <p className={`text-sm font-black tabular-nums mt-0.5 ${selectedNet >= 0 ? 'text-stone-800' : 'text-rose-600'}`}>
-                                {isPrivacyMode ? '$****' : `${selectedNet < 0 ? '-' : '+'}$${fmt(Math.abs(selectedNet))}`}
-                            </p>
-                        </div>
-                    </div>
-
-                    <div className="h-36 flex items-end gap-2 justify-between px-1">
-                        {(() => {
-                            const maxVal = Math.max(...trendData.map(x => Math.max(x.income, x.expense))) || 1;
-                            return trendData.map((d, i) => {
-                                const hInc = Math.max(3, (d.income / maxVal) * 100);
-                                const hExp = Math.max(3, (d.expense / maxVal) * 100);
-                                const isSelected = i === activeIdx;
-                                return (
-                                    <button
-                                        key={d.month || i}
-                                        type="button"
-                                        onClick={() => setSelectedTrendIdx(i)}
-                                        className={`flex flex-col items-center gap-2 flex-1 py-1.5 rounded-xl transition-all cursor-pointer ${isSelected ? 'bg-stone-100 ring-1 ring-stone-200' : 'hover:bg-stone-50'}`}
-                                    >
-                                        <div className="w-full flex items-end justify-center gap-1 h-28">
-                                            <div style={{height:`${hInc}%`}} className={`w-2.5 sm:w-3.5 bg-emerald-400 rounded-t-sm transition-opacity ${isSelected ? 'opacity-100' : 'opacity-45'}`}></div>
-                                            <div style={{height:`${hExp}%`}} className={`w-2.5 sm:w-3.5 bg-rose-400 rounded-t-sm transition-opacity ${isSelected ? 'opacity-100' : 'opacity-45'}`}></div>
-                                        </div>
-                                        <span className={`text-[11px] font-bold ${isSelected ? 'text-stone-800' : 'text-stone-400'}`}>{d.label}</span>
-                                    </button>
-                                );
-                            });
-                        })()}
-                    </div>
-                    <div className="flex justify-center gap-4 mt-3 text-[10px] text-stone-400">
-                        <div className="flex items-center gap-1"><div className="w-2 h-2 bg-emerald-400 rounded-full"></div>收入</div>
-                        <div className="flex items-center gap-1"><div className="w-2 h-2 bg-rose-400 rounded-full"></div>支出</div>
                     </div>
                 </div>
             </div>

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Icon } from './Icon';
-import { safeNum, normalizeHoldings } from '../utils';
+import { safeNum, normalizeHoldings, decomposeSettlementLegs } from '../utils';
 
 export const TransactionModal = ({
     txForm, setTxForm, editingTx,
@@ -9,10 +9,30 @@ export const TransactionModal = ({
     installment, setInstallment,
     isAdvanceSplit, setIsAdvanceSplit, splitData, setSplitData,
     stockForm, setStockForm,
+    settlementLegs, setSettlementLegs,
     updateAdvanceRow, removeAdvanceRow, addAdvanceRow,
     handleTxSave,
     setModal, setEditingCategory, setEditingCategoryType
 }) => {
+    const settlementSummary = txForm.type === 'settlement' ? decomposeSettlementLegs(settlementLegs) : null;
+    const settlementCurrencies = txForm.type === 'settlement'
+        ? new Set(
+            (settlementLegs || [])
+                .filter(l => l.accountId && parseFloat(l.amount) > 0)
+                .map(l => accounts.find(a => a.id === l.accountId)?.currency || 'TWD')
+        )
+        : new Set();
+    const hasMixedSettlementCurrency = settlementCurrencies.size > 1;
+    const updateSettlementLeg = (idx, field, val) => {
+        setSettlementLegs(prev => prev.map((leg, i) => (i === idx ? { ...leg, [field]: val } : leg)));
+    };
+    const addSettlementLeg = () => {
+        setSettlementLegs(prev => [...prev, { direction: 'out', accountId: '', amount: '' }]);
+    };
+    const removeSettlementLeg = (idx) => {
+        if (settlementLegs.length <= 2) return;
+        setSettlementLegs(prev => prev.filter((_, i) => i !== idx));
+    };
     const computeAutoPrincipal = (sourceAcc, targetAcc, holding, sellShares) => {
         if (!holding || !sellShares || sellShares <= 0) return '';
         const qty = parseFloat(holding.qty) || 0;
@@ -45,67 +65,84 @@ export const TransactionModal = ({
                     </div>
                 )}
                 
-                <input 
-                    type="text" 
-                    inputMode="decimal" 
-                    className="w-full text-4xl font-black mb-2 outline-none tabular-nums text-stone-800 placeholder-stone-300 bg-transparent" 
-                    placeholder="0" 
-                    value={txForm.amount} 
-                    onChange={e => {
-                        let val = e.target.value.replace(/[．。]/g, '.');
-                        val = val.replace(/[^0-9+\-*/.]/g, ''); 
-                        val = val.replace(/\.{2,}/g, '.');
-                        setTxForm({...txForm, amount: val});
-                    }} 
-                    onBlur={() => {
-                        try {
-                            const cleanStr = String(txForm.amount || '').replace(/[+\-*/.]+$/, '');
-                            if(/[+\-*/]/.test(cleanStr)){
-                                const result = new Function('return ' + cleanStr)();
-                                if(Number.isFinite(result)) setTxForm({...txForm, amount: parseFloat(result.toFixed(2)).toString()});
-                            }
-                        } catch(e) {}
-                    }}
-                    autoFocus 
-                />
-                
-                <div className="flex gap-1.5 mb-4">
-                    {['+', '-', '*', '/', '.'].map(op => (
-                        <button 
-                            key={op}
-                            onClick={() => {
-                                let newVal = (txForm.amount || '') + op;
-                                newVal = newVal.replace(/([+\-*/.])\1+/g, '$1');
-                                setTxForm({...txForm, amount: newVal});
+                {txForm.type === 'settlement' ? (
+                    <div className="mb-4 p-4 rounded-xl bg-stone-50 border border-stone-200/80 text-center">
+                        <p className="text-xs font-bold text-stone-400 mb-1">
+                            {settlementSummary.net < 0 ? '本次實際淨支出' : settlementSummary.net > 0 ? '本次實際淨收入' : '純過水（無個人損益）'}
+                        </p>
+                        <div className={`text-3xl font-black tabular-nums ${settlementSummary.net < 0 ? 'text-rose-600' : settlementSummary.net > 0 ? 'text-emerald-600' : 'text-stone-700'}`}>
+                            {settlementSummary.net > 0 ? '+' : settlementSummary.net < 0 ? '-' : ''}${safeNum(Math.abs(settlementSummary.net))}
+                        </div>
+                        <div className="mt-1.5 flex justify-center gap-4 text-[11px] font-bold tabular-nums">
+                            <span className="text-emerald-600">總收 +${safeNum(settlementSummary.totalIn)}</span>
+                            <span className="text-rose-500">總付 -${safeNum(settlementSummary.totalOut)}</span>
+                        </div>
+                    </div>
+                ) : (
+                    <React.Fragment>
+                        <input 
+                            type="text" 
+                            inputMode="decimal" 
+                            className="w-full text-4xl font-black mb-2 outline-none tabular-nums text-stone-800 placeholder-stone-300 bg-transparent" 
+                            placeholder="0" 
+                            value={txForm.amount} 
+                            onChange={e => {
+                                let val = e.target.value.replace(/[．。]/g, '.');
+                                val = val.replace(/[^0-9+\-*/.]/g, ''); 
+                                val = val.replace(/\.{2,}/g, '.');
+                                setTxForm({...txForm, amount: val});
+                            }} 
+                            onBlur={() => {
+                                try {
+                                    const cleanStr = String(txForm.amount || '').replace(/[+\-*/.]+$/, '');
+                                    if(/[+\-*/]/.test(cleanStr)){
+                                        const result = new Function('return ' + cleanStr)();
+                                        if(Number.isFinite(result)) setTxForm({...txForm, amount: parseFloat(result.toFixed(2)).toString()});
+                                    }
+                                } catch(e) {}
                             }}
-                            className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-600 py-1.5 rounded-lg font-black text-lg transition-colors active:scale-95"
-                        >
-                            {op === '*' ? '×' : op === '/' ? '÷' : op}
-                        </button>
-                    ))}
-                    <button 
-                        onClick={() => {
-                            try {
-                                const cleanStr = String(txForm.amount || '').replace(/[+\-*/.]+$/, '');
-                                if(/[+\-*/]/.test(cleanStr)){
-                                    const result = new Function('return ' + cleanStr)();
-                                    if(Number.isFinite(result)) setTxForm({...txForm, amount: parseFloat(result.toFixed(2)).toString()});
-                                }
-                            } catch(e) {}
-                        }}
-                        className="flex-[1.5] bg-emerald-100 hover:bg-emerald-200 text-emerald-600 py-1.5 rounded-lg font-black text-lg transition-colors active:scale-95"
-                    >
-                        =
-                    </button>
-                </div>
+                            autoFocus 
+                        />
+                        
+                        <div className="flex gap-1.5 mb-4">
+                            {['+', '-', '*', '/', '.'].map(op => (
+                                <button 
+                                    key={op}
+                                    onClick={() => {
+                                        let newVal = (txForm.amount || '') + op;
+                                        newVal = newVal.replace(/([+\-*/.])\1+/g, '$1');
+                                        setTxForm({...txForm, amount: newVal});
+                                    }}
+                                    className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-600 py-1.5 rounded-lg font-black text-lg transition-colors active:scale-95"
+                                >
+                                    {op === '*' ? '×' : op === '/' ? '÷' : op}
+                                </button>
+                            ))}
+                            <button 
+                                onClick={() => {
+                                    try {
+                                        const cleanStr = String(txForm.amount || '').replace(/[+\-*/.]+$/, '');
+                                        if(/[+\-*/]/.test(cleanStr)){
+                                            const result = new Function('return ' + cleanStr)();
+                                            if(Number.isFinite(result)) setTxForm({...txForm, amount: parseFloat(result.toFixed(2)).toString()});
+                                        }
+                                    } catch(e) {}
+                                }}
+                                className="flex-[1.5] bg-emerald-100 hover:bg-emerald-200 text-emerald-600 py-1.5 rounded-lg font-black text-lg transition-colors active:scale-95"
+                            >
+                                =
+                            </button>
+                        </div>
+                    </React.Fragment>
+                )}
                 
-                <div className="grid grid-cols-3 gap-2 mb-4">
+                <div className={`grid ${editingTx ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5 mb-4`}>
                     <button 
                         onClick={()=>{
                             setTxForm({...txForm, type:'expense', category: categories['expense']?.[0]?.name || '', toAccountId: '', toAmount: ''});
                             setStockForm({ enabled: false, symbol: '', shares: '' });
                         }} 
-                        className={`p-3 rounded-lg font-bold transition-colors ${txForm.type==='expense'?'bg-rose-100 text-rose-600':'bg-stone-100 text-stone-500'}`}
+                        className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='expense'?'bg-rose-100 text-rose-600':'bg-stone-100 text-stone-500'}`}
                     >
                         支出
                     </button>
@@ -115,7 +152,7 @@ export const TransactionModal = ({
                             setInstallment({ enabled: false, periods: 3 });
                             setStockForm({ enabled: false, symbol: '', shares: '' });
                         }} 
-                        className={`p-3 rounded-lg font-bold transition-colors ${txForm.type==='income'?'bg-emerald-100 text-emerald-600':'bg-stone-100 text-stone-500'}`}
+                        className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='income'?'bg-emerald-100 text-emerald-600':'bg-stone-100 text-stone-500'}`}
                     >
                         收入
                     </button>
@@ -125,14 +162,170 @@ export const TransactionModal = ({
                             setInstallment({ enabled: false, periods: 3 });
                             setStockForm({ enabled: false, symbol: '', shares: '' });
                         }} 
-                        className={`p-3 rounded-lg font-bold transition-colors ${txForm.type==='transfer'?'bg-slate-200 text-slate-700':'bg-stone-100 text-stone-500'}`}
+                        className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='transfer'?'bg-slate-200 text-slate-700':'bg-stone-100 text-stone-500'}`}
                     >
                         轉帳
                     </button>
+                    {!editingTx && (
+                        <button 
+                            onClick={()=>{
+                                setTxForm({...txForm, type:'settlement', category: '', subCategory: ''});
+                                setInstallment({ enabled: false, periods: 3 });
+                                setIsOffset(false);
+                                setIsAdvanceSplit(false);
+                                setStockForm({ enabled: false, symbol: '', shares: '' });
+                            }} 
+                            className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='settlement'?'bg-amber-100 text-amber-700':'bg-stone-100 text-stone-500'}`}
+                        >
+                            結算
+                        </button>
+                    )}
                 </div>
                 
                 <div className="space-y-4">
-                    {txForm.type === 'transfer' ? (
+                    {txForm.type === 'settlement' ? (
+                        <div className="space-y-3">
+                            <div className="bg-stone-50 p-3.5 rounded-xl border border-stone-200/80 space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-xs font-bold text-stone-500">實際發生的各帳戶進出（代收代付）</span>
+                                    <span className="text-[10px] text-stone-400">點「收/付」切換</span>
+                                </div>
+                                {settlementLegs.map((leg, idx) => (
+                                    <div key={idx} className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            onClick={() => updateSettlementLeg(idx, 'direction', leg.direction === 'in' ? 'out' : 'in')}
+                                            className={`px-2.5 py-2 rounded-lg text-xs font-black shrink-0 border transition-colors ${leg.direction === 'in' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-600 border-rose-200'}`}
+                                        >
+                                            {leg.direction === 'in' ? '收 +' : '付 -'}
+                                        </button>
+                                        <select
+                                            className="flex-1 min-w-0 bg-white p-2 rounded-lg text-sm font-bold text-stone-700 border border-stone-200 outline-none focus:border-amber-400"
+                                            value={leg.accountId}
+                                            onChange={e => updateSettlementLeg(idx, 'accountId', e.target.value)}
+                                        >
+                                            <option value="">選擇帳戶</option>
+                                            {accounts.filter(a => !a.isArchived).map(a => (
+                                                <option key={a.id} value={a.id}>{a.name}{a.currency !== 'TWD' ? ` (${a.currency})` : ''}</option>
+                                            ))}
+                                        </select>
+                                        <input
+                                            type="number"
+                                            step="any"
+                                            placeholder="金額"
+                                            className="w-24 p-2 bg-white rounded-lg text-sm font-bold text-right tabular-nums border border-stone-200 outline-none focus:border-amber-400"
+                                            value={leg.amount}
+                                            onChange={e => updateSettlementLeg(idx, 'amount', e.target.value)}
+                                        />
+                                        {settlementLegs.length > 2 && (
+                                            <button type="button" onClick={() => removeSettlementLeg(idx)} className="text-stone-300 hover:text-rose-500 p-1 shrink-0">
+                                                <Icon name="x" size={16}/>
+                                            </button>
+                                        )}
+                                    </div>
+                                ))}
+                                <button
+                                    type="button"
+                                    onClick={addSettlementLeg}
+                                    className="w-full py-2 text-xs font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 rounded-lg border border-dashed border-amber-200 flex items-center justify-center gap-1 transition-colors"
+                                >
+                                    <Icon name="plus" size={14}/> 新增一筆帳戶進出
+                                </button>
+                                {hasMixedSettlementCurrency && (
+                                    <p className="text-xs text-rose-600 font-bold bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                                        ⚠️ 結算模式請選擇相同幣別的帳戶
+                                    </p>
+                                )}
+                            </div>
+
+                            {/* 淨損益不為 0 時，顯示對應的支出或收入類別 */}
+                            {settlementSummary.net !== 0 && (() => {
+                                const netCatType = settlementSummary.net < 0 ? 'expense' : 'income';
+                                const catList = categories[netCatType] || [];
+                                const activeCatName = catList.some(c => c.name === txForm.category)
+                                    ? txForm.category
+                                    : (catList[0]?.name || '');
+                                const currentCat = catList.find(c => c.name === activeCatName);
+                                return (
+                                    <div className="space-y-2.5">
+                                        <p className="text-xs font-bold text-stone-500 ml-1">
+                                            淨{netCatType === 'expense' ? '支出' : '收入'}分類
+                                        </p>
+                                        <div className="flex flex-wrap gap-1.5">
+                                            {catList.map(c => (
+                                                <button
+                                                    key={c.name}
+                                                    type="button"
+                                                    onClick={() => setTxForm({ ...txForm, category: c.name, subCategory: '' })}
+                                                    className={`whitespace-nowrap px-3 py-1.5 rounded-full font-bold text-xs transition-all flex items-center gap-1 shadow-sm ${
+                                                        activeCatName === c.name
+                                                        ? 'bg-stone-800 text-white'
+                                                        : 'bg-white border border-stone-200 text-stone-500 hover:bg-stone-50'
+                                                    }`}
+                                                >
+                                                    <Icon name={c.icon} size={14} />
+                                                    {c.name}
+                                                </button>
+                                            ))}
+                                        </div>
+                                        {currentCat && currentCat.subs && currentCat.subs.length > 0 && (
+                                            <div className="grid grid-cols-3 gap-1.5">
+                                                {currentCat.subs.map(s => (
+                                                    <button
+                                                        key={s}
+                                                        type="button"
+                                                        onClick={() => setTxForm({ ...txForm, category: activeCatName, subCategory: txForm.subCategory === s ? '' : s })}
+                                                        className={`p-2 rounded-xl text-xs font-bold border transition-all truncate ${
+                                                            txForm.subCategory === s
+                                                            ? 'bg-rose-50 text-rose-600 border-rose-200'
+                                                            : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-50'
+                                                        }`}
+                                                    >
+                                                        {s}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })()}
+
+                            {/* 自動拆帳預覽 */}
+                            {(settlementSummary.transfers.length > 0 || settlementSummary.expenses.length > 0 || settlementSummary.incomes.length > 0) && (
+                                <div className="p-3 bg-amber-50/70 border border-amber-200/80 rounded-xl space-y-1.5">
+                                    <p className="text-[11px] font-bold text-amber-800">系統將自動拆解為（不灌水報表）：</p>
+                                    {settlementSummary.transfers.map((tr, i) => {
+                                        const fromName = accounts.find(a => a.id === tr.fromAccountId)?.name || '未知';
+                                        const toName = accounts.find(a => a.id === tr.toAccountId)?.name || '未知';
+                                        return (
+                                            <div key={`tr-${i}`} className="text-xs text-stone-600 flex justify-between tabular-nums">
+                                                <span>🔁 轉帳：{fromName} ➝ {toName}</span>
+                                                <span className="font-bold">${safeNum(tr.amount)}</span>
+                                            </div>
+                                        );
+                                    })}
+                                    {settlementSummary.expenses.map((ex, i) => {
+                                        const accName = accounts.find(a => a.id === ex.accountId)?.name || '未知';
+                                        return (
+                                            <div key={`ex-${i}`} className="text-xs text-rose-600 flex justify-between font-bold tabular-nums">
+                                                <span>💸 支出：{accName}</span>
+                                                <span>-${safeNum(ex.amount)}</span>
+                                            </div>
+                                        );
+                                    })}
+                                    {settlementSummary.incomes.map((inc, i) => {
+                                        const accName = accounts.find(a => a.id === inc.accountId)?.name || '未知';
+                                        return (
+                                            <div key={`inc-${i}`} className="text-xs text-emerald-600 flex justify-between font-bold tabular-nums">
+                                                <span>💰 收入：{accName}</span>
+                                                <span>+${safeNum(inc.amount)}</span>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+                    ) : txForm.type === 'transfer' ? (
                         <div className="flex flex-col gap-2 bg-stone-50 p-4 rounded-xl border border-stone-100">
                             <div className="w-full">
                                 <label className="text-xs text-stone-500 font-bold ml-1 mb-1 block">從 轉出</label>

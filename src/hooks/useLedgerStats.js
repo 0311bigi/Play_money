@@ -94,16 +94,64 @@ export const useLedgerStats = ({
         return { type:'success', icon:'thumbs-up', text:`預算剩餘 $${(monthlyBudget - stats.exp).toLocaleString()}` };
     }, [stats, monthlyBudget]);
     
-    // 5. 報表分析資料
+    // 5. 報表分析資料（含本期儲蓄、投資淨投入、較上期變化與資產成長摘要）
     const analysisData = useMemo(() => {
         const bookTxs = transactions.filter(tx => (tx.bookId || 'main') === currentBook.id);
+        const [curY, curM] = currentLedgerMonth.split('-').map(Number);
+
         let filteredTx = [];
+        let prevFilteredTx = [];
         if (analysisMode === 'month') { 
-            filteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 7) === currentLedgerMonth); 
+            filteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 7) === currentLedgerMonth);
+            const prevDate = new Date(curY, curM - 2, 1);
+            const prevMonthStr = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
+            prevFilteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 7) === prevMonthStr);
         } else if (analysisMode === 'year') { 
-            const year = currentLedgerMonth.split('-')[0]; 
-            filteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 4) === year); 
+            const year = String(curY);
+            const prevYear = String(curY - 1);
+            filteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 4) === year);
+            prevFilteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 4) === prevYear);
         }
+
+        let periodIncome = 0;
+        let periodExpense = 0;
+        let periodInvestNet = 0;
+        filteredTx.forEach(t => {
+            const baseAmt = getBaseAmt(t, accounts, exchangeRates);
+            if (t.type === 'income') periodIncome += baseAmt;
+            else if (t.type === 'expense') periodExpense += baseAmt;
+            else if (t.type === 'transfer') {
+                const fromAcc = accounts.find(a => a.id === t.accountId);
+                const toAcc = accounts.find(a => a.id === t.toAccountId);
+                const fromIsInv = fromAcc && fromAcc.type === 'invest';
+                const toIsInv = toAcc && toAcc.type === 'invest';
+                if (toIsInv && !fromIsInv) periodInvestNet += baseAmt;
+                if (fromIsInv && !toIsInv) periodInvestNet -= baseAmt;
+            }
+        });
+
+        let prevIncome = 0;
+        let prevExpense = 0;
+        prevFilteredTx.forEach(t => {
+            const baseAmt = getBaseAmt(t, accounts, exchangeRates);
+            if (t.type === 'income') prevIncome += baseAmt;
+            else if (t.type === 'expense') prevExpense += baseAmt;
+        });
+
+        const periodSavings = periodIncome - periodExpense;
+        const prevSavings = prevIncome - prevExpense;
+        const hasPrevData = prevFilteredTx.length > 0;
+        const savingRate = periodIncome > 0 ? (periodSavings / periodIncome) * 100 : null;
+
+        let investUnrealized = 0;
+        accounts.forEach(a => {
+            if (a.type === 'invest' && a.includeInTotal !== false) {
+                const rate = a.currency !== 'TWD' ? (exchangeRates[a.currency] || 1) : 1;
+                const ledgerBal = stats.bals[a.id] || 0;
+                const mv = a.marketValue ? parseFloat(a.marketValue) : ledgerBal;
+                investUnrealized += (mv - ledgerBal) * rate;
+            }
+        });
 
         const targetTx = filteredTx.filter(t => t.type === analysisType);
         const total = targetTx.reduce((sum, t) => sum + getBaseAmt(t, accounts, exchangeRates), 0);
@@ -128,8 +176,24 @@ export const useLedgerStats = ({
                 .sort((a,b) => b.value - a.value);
             return { name, value: data.total, percent, color, subs: subList, txs: data.txs.sort((a, b) => a.date < b.date ? 1 : (a.date > b.date ? -1 : 0)) };
         }).sort((a,b) => b.value - a.value);
-        return { total, chart: chartData };
-    }, [transactions, analysisMode, currentLedgerMonth, currentBook, analysisType, categories, accounts, exchangeRates]);
+
+        return {
+            total,
+            chart: chartData,
+            summary: {
+                income: periodIncome,
+                expense: periodExpense,
+                savings: periodSavings,
+                savingRate,
+                prevSavings,
+                savingsDiff: periodSavings - prevSavings,
+                hasPrevData,
+                investNet: periodInvestNet,
+                totalAsset: stats.totalAsset,
+                investUnrealized
+            }
+        };
+    }, [transactions, analysisMode, currentLedgerMonth, currentBook, analysisType, categories, accounts, exchangeRates, stats]);
 
     // 6. 首頁分群交易列表
     const groupedTransactions = useMemo(() => {

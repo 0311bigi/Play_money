@@ -37,7 +37,8 @@ export const MarketValueModal = ({
                 next.price = parseFloat((qty * unit).toFixed(2));
             } else if (field === 'price' && qty > 0) {
                 const totalP = parseFloat(rawVal) || 0;
-                next.unitPrice = totalP > 0 ? parseFloat((totalP / qty).toFixed(4)) : '';
+                const derived = totalP > 0 ? totalP / qty : 0;
+                next.unitPrice = derived > 0 ? parseFloat(derived.toFixed(derived < 10 ? 4 : 2)) : '';
             }
             return next;
         });
@@ -54,16 +55,21 @@ export const MarketValueModal = ({
     };
 
     return (
-        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4">
-            <div className="bg-white w-full max-w-md p-6 rounded-2xl max-h-[90vh] flex flex-col">
-                <h3 className="font-bold text-xl mb-1 text-stone-800">持倉與市值管理</h3>
-                <p className="text-sm text-stone-500 mb-4">{editTarget.name} ({editTarget.currency})</p>
+        <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-3 sm:p-4">
+            <div className="bg-white w-full max-w-lg p-5 rounded-2xl max-h-[92vh] flex flex-col">
+                <div className="flex items-baseline justify-between mb-3">
+                    <div>
+                        <h3 className="font-bold text-xl text-stone-800">持倉與市值管理</h3>
+                        <p className="text-xs text-stone-500">{editTarget.name} ({editTarget.currency})</p>
+                    </div>
+                    <span className="text-xs font-bold text-stone-400">共 {holdingForm.length} 檔</span>
+                </div>
 
-                <div className="mb-4 bg-stone-50 p-4 rounded-xl text-center border border-stone-100">
-                    <p className="text-xs text-stone-400 font-bold mb-1">當前總市值 ({editTarget.currency})</p>
-                    <div className="text-3xl font-black text-stone-800 tabular-nums mb-1">${safeNum(currentSum)}</div>
+                <div className="mb-4 bg-stone-50 p-3.5 rounded-xl text-center border border-stone-100">
+                    <p className="text-xs text-stone-400 font-bold mb-0.5">當前總市值 ({editTarget.currency})</p>
+                    <div className="text-3xl font-black text-stone-800 tabular-nums">${safeNum(currentSum)}</div>
                     {editTarget.currency !== 'TWD' && (
-                        <div className="text-sm font-bold text-rose-500 tabular-nums">≈ TWD ${safeNum(Math.round(currentSum * rate))}</div>
+                        <div className="text-xs font-bold text-rose-500 tabular-nums mt-0.5">≈ TWD ${safeNum(Math.round(currentSum * rate))}</div>
                     )}
                     {hasAnyCost && (
                         <div className="mt-2 pt-2 border-t border-stone-200/70 flex justify-center gap-4 text-xs font-bold tabular-nums">
@@ -75,97 +81,111 @@ export const MarketValueModal = ({
                     )}
                 </div>
 
-                <div className="flex-1 overflow-y-auto mb-4 min-h-0 pr-0.5">
-                    <div className="space-y-3">
-                        {holdingForm.map((h, idx) => {
-                            const qty = parseFloat(h.qty) || 0;
-                            const rowTotal = getRowTotal(h);
-                            const rowCost = (h.cost !== '' && h.cost !== null && h.cost !== undefined) ? parseFloat(h.cost) : null;
-                            const avgCost = (rowCost !== null && qty > 0) ? (rowCost / qty) : null;
-                            const pnl = rowCost !== null ? (rowTotal - rowCost) : null;
-                            const pnlPct = (rowCost !== null && rowCost > 0) ? ((pnl / rowCost) * 100) : null;
+                <div className="flex-1 overflow-y-auto mb-4 min-h-0 space-y-3 no-scrollbar">
+                    {holdingForm.map((h, idx) => {
+                        const qty = parseFloat(h.qty) || 0;
+                        const rowTotal = getRowTotal(h);
+                        const rowCost = (h.cost !== '' && h.cost !== null && h.cost !== undefined) ? parseFloat(h.cost) : null;
+                        const avgCost = (rowCost !== null && qty > 0) ? (rowCost / qty) : null;
+                        const pnl = rowCost !== null ? (rowTotal - rowCost) : null;
+                        const pnlPct = (rowCost !== null && rowCost > 0) ? ((pnl / rowCost) * 100) : null;
 
-                            return (
-                                <div key={idx} className="p-3 bg-stone-50/80 border border-stone-200/80 rounded-xl space-y-2">
-                                    <div className="flex gap-1.5 items-center">
-                                        <input
-                                            placeholder="代號"
-                                            className="w-[26%] p-1.5 bg-white border border-stone-200 rounded-lg text-sm font-bold uppercase"
-                                            value={h.symbol || ''}
-                                            onChange={e => updateHoldingField(idx, 'symbol', e.target.value)}
-                                        />
-                                        <input
-                                            type="number"
-                                            step="any"
-                                            placeholder="股數"
-                                            className="w-[26%] p-1.5 bg-white border border-stone-200 rounded-lg text-sm tabular-nums"
-                                            value={h.qty ?? ''}
-                                            onChange={e => updateHoldingField(idx, 'qty', e.target.value)}
-                                        />
-                                        <input
-                                            type="number"
-                                            step="any"
-                                            placeholder={qty > 0 ? '現價(單價)' : '總市值'}
-                                            className="flex-1 p-1.5 bg-white border border-stone-200 rounded-lg text-sm font-bold tabular-nums"
-                                            value={qty > 0 ? (h.unitPrice ?? '') : (h.price ?? '')}
-                                            onChange={e => updateHoldingField(idx, qty > 0 ? 'unitPrice' : 'price', e.target.value)}
-                                        />
-                                        <div className="flex flex-col">
+                        return (
+                            <div key={idx} className="p-3 bg-stone-50 border border-stone-200/80 rounded-xl space-y-2.5">
+                                {/* 第一列：代號 + 市值 + 排序/刪除 */}
+                                <div className="flex items-center justify-between gap-2">
+                                    <input
+                                        placeholder="股票代號"
+                                        className="w-28 px-2.5 py-1.5 bg-white border border-stone-200 rounded-lg text-sm font-black uppercase text-stone-800 outline-none focus:border-rose-400"
+                                        value={h.symbol || ''}
+                                        onChange={e => updateHoldingField(idx, 'symbol', e.target.value)}
+                                    />
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                        <div className="text-right tabular-nums mr-1">
+                                            <span className="text-[10px] text-stone-400 font-bold block leading-tight">市值</span>
+                                            <span className="text-sm font-black text-stone-800">${safeNum(rowTotal)}</span>
+                                        </div>
+                                        <div className="flex flex-col border-l border-stone-200 pl-1">
                                             <button
                                                 onClick={() => moveHolding(idx, -1)}
                                                 disabled={idx === 0}
                                                 className={`p-0.5 ${idx === 0 ? 'text-stone-200' : 'text-stone-400 hover:text-stone-700'}`}
+                                                aria-label="上移"
                                             >
-                                                <Icon name="chevron-up" size={12}/>
+                                                <Icon name="chevron-up" size={14}/>
                                             </button>
                                             <button
                                                 onClick={() => moveHolding(idx, 1)}
                                                 disabled={idx === holdingForm.length - 1}
                                                 className={`p-0.5 ${idx === holdingForm.length - 1 ? 'text-stone-200' : 'text-stone-400 hover:text-stone-700'}`}
+                                                aria-label="下移"
                                             >
-                                                <Icon name="chevron-down" size={12}/>
+                                                <Icon name="chevron-down" size={14}/>
                                             </button>
                                         </div>
-                                        <button onClick={() => setHoldingForm(holdingForm.filter((_, i) => i !== idx))} className="text-stone-300 hover:text-red-500 p-1">
+                                        <button onClick={() => setHoldingForm(holdingForm.filter((_, i) => i !== idx))} className="text-stone-300 hover:text-red-500 p-1" aria-label="刪除">
                                             <Icon name="x" size={16}/>
                                         </button>
                                     </div>
+                                </div>
 
-                                    <div className="flex items-center justify-between gap-2 text-xs">
-                                        <div className="flex items-center gap-1.5 flex-1">
-                                            <span className="text-stone-400 shrink-0">總成本</span>
-                                            <input
-                                                type="number"
-                                                step="any"
-                                                placeholder="選填"
-                                                className="w-24 px-2 py-1 bg-white border border-stone-200 rounded text-xs tabular-nums text-stone-600"
-                                                value={h.cost ?? ''}
-                                                onChange={e => updateHoldingField(idx, 'cost', e.target.value)}
-                                            />
-                                            {avgCost !== null && (
-                                                <span className="text-[10px] text-stone-400 tabular-nums whitespace-nowrap">
-                                                    均 ${safeNum(avgCost)}
-                                                </span>
-                                            )}
-                                        </div>
-                                        <div className="text-right tabular-nums shrink-0">
-                                            <div className="font-bold text-stone-700">市值 ${safeNum(rowTotal)}</div>
-                                            {pnl !== null && (
-                                                <div className={`text-[10px] font-bold ${pnl >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
-                                                    {pnl >= 0 ? '+' : '-'}${safeNum(Math.abs(pnl))}
-                                                    {pnlPct !== null ? ` (${pnl >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)` : ''}
-                                                </div>
-                                            )}
-                                        </div>
+                                {/* 第二列：股數 / 現價(單價) / 總成本 三等分寬敞輸入 */}
+                                <div className="grid grid-cols-3 gap-2">
+                                    <div>
+                                        <label className="text-[10px] font-bold text-stone-400 block mb-1 ml-0.5">股數</label>
+                                        <input
+                                            type="number"
+                                            step="any"
+                                            placeholder="0"
+                                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-sm font-bold text-stone-700 tabular-nums outline-none focus:border-rose-400"
+                                            value={h.qty ?? ''}
+                                            onChange={e => updateHoldingField(idx, 'qty', e.target.value)}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="text-[10px] font-bold text-stone-400 block mb-1 ml-0.5">{qty > 0 ? '現價 (單價)' : '總市值'}</label>
+                                        <input
+                                            type="number"
+                                            step="any"
+                                            placeholder="0"
+                                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-sm font-bold text-stone-800 tabular-nums outline-none focus:border-rose-400"
+                                            value={qty > 0 ? (h.unitPrice ?? '') : (h.price ?? '')}
+                                            onChange={e => updateHoldingField(idx, qty > 0 ? 'unitPrice' : 'price', e.target.value)}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="text-[10px] font-bold text-stone-400 block mb-1 ml-0.5">總成本 (選填)</label>
+                                        <input
+                                            type="number"
+                                            step="any"
+                                            placeholder="選填"
+                                            className="w-full px-2 py-1.5 bg-white border border-stone-200 rounded-lg text-sm text-stone-600 tabular-nums outline-none focus:border-rose-400"
+                                            value={h.cost ?? ''}
+                                            onChange={e => updateHoldingField(idx, 'cost', e.target.value)}
+                                        />
                                     </div>
                                 </div>
-                            );
-                        })}
-                    </div>
-                    <div className="mt-4 flex gap-2">
+
+                                {/* 第三列（有填成本才顯示）：平均成本與未實現損益 */}
+                                {pnl !== null && (
+                                    <div className="pt-1.5 border-t border-stone-200/70 flex items-center justify-between text-xs tabular-nums">
+                                        <span className="text-stone-400 font-bold">
+                                            {avgCost !== null ? `均價 $${safeNum(avgCost)}` : ''}
+                                        </span>
+                                        <span className={`font-bold ${pnl >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
+                                            損益 {pnl >= 0 ? '+' : '-'}${safeNum(Math.abs(pnl))}
+                                            {pnlPct !== null ? ` (${pnl >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)` : ''}
+                                        </span>
+                                    </div>
+                                )}
+                            </div>
+                        );
+                    })}
+
+                    <div className="pt-1">
                         <button
                             onClick={() => setHoldingForm([...holdingForm, { symbol: '', qty: '', unitPrice: '', price: '', cost: '' }])}
-                            className="text-xs font-bold text-stone-500 bg-stone-100 px-3 py-2 rounded-lg hover:bg-stone-200 flex items-center gap-1"
+                            className="w-full py-2.5 text-xs font-bold text-stone-500 bg-stone-100 rounded-xl hover:bg-stone-200 flex items-center justify-center gap-1 border border-dashed border-stone-300"
                         >
                             <Icon name="plus" size={14}/> 新增持倉
                         </button>
@@ -179,7 +199,7 @@ export const MarketValueModal = ({
                     </div>
                 )}
 
-                <div className="flex gap-3 pt-2 border-t border-stone-100">
+                <div className="flex gap-3 pt-3 border-t border-stone-100">
                     <button onClick={()=>setModal(null)} className="flex-1 py-3 rounded-xl bg-stone-100 text-stone-500 font-bold">取消</button>
                     <button onClick={handleUpdateMarketValue} className="flex-1 bg-rose-500 text-white py-3 rounded-xl font-bold shadow-lg">更新</button>
                 </div>
