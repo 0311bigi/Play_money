@@ -24,27 +24,8 @@ export const AssetsTab = ({
         return sum + (parseFloat(r.amount) * rate);
     }, 0);
 
-    const calculateBilledDebt = (acc) => {
-        const currentTotalDebt = Math.max(0, -(stats.bals[acc.id] || 0));
-        const cDay = parseInt(acc.closingDay || 27);
-        const todayObj = new Date();
-        let lastClosingDate;
-        if (todayObj.getDate() > cDay) {
-            lastClosingDate = new Date(todayObj.getFullYear(), todayObj.getMonth(), cDay);
-        } else {
-            lastClosingDate = new Date(todayObj.getFullYear(), todayObj.getMonth() - 1, cDay);
-        }
-        const lastClosingDateStr = `${lastClosingDate.getFullYear()}-${String(lastClosingDate.getMonth()+1).padStart(2,'0')}-${String(lastClosingDate.getDate()).padStart(2,'0')}`;
-        let unbilledNewDebt = 0;
-        transactions.forEach(t => {
-            if (t.date > lastClosingDateStr && t.accountId === acc.id) {
-                if (t.type === 'expense' || t.type === 'advance' || t.type === 'transfer') {
-                    unbilledNewDebt += parseFloat(t.amount) || 0;
-                }
-            }
-        });
-        return Math.max(0, currentTotalDebt - unbilledNewDebt);
-    };
+    // 改用 useLedgerStats 精準計算的已出帳未繳金額（排除未來分期、刷退與未到期預約轉帳干擾）
+    const calculateBilledDebt = (acc) => stats.creditSummaries?.[acc.id]?.billedUnpaid || 0;
 
     const getBankBal = (keyword, exclude = null) => accounts.filter(a => a.type === 'bank' && a.name.includes(keyword) && (!exclude || !a.name.includes(exclude)) && !a.isArchived).reduce((s, a) => s + (stats.bals[a.id] || 0) * getRate(a.id), 0);
     const getCardBilledDebt = (keyword) => accounts.filter(a => a.type === 'credit' && a.name.includes(keyword) && !a.isArchived).reduce((s, a) => s + calculateBilledDebt(a) * getRate(a.id), 0);
@@ -64,8 +45,11 @@ export const AssetsTab = ({
     const mainPower = dawhoBank + spBank; 
     const lastMonthIncome = trendData[4] ? trendData[4].income : 0;
     const estimatedCurrentIncome = Math.max(stats.inc, lastMonthIncome);
+    const installmentExp = stats.installmentExp || 0;
+    const regularExp = stats.regularExp ?? stats.exp;
     const isTemporarilyNegative = stats.inc < stats.exp && stats.exp <= estimatedCurrentIncome;
     const isTrulyOverdrawn = stats.exp > estimatedCurrentIncome;
+    const isOverdrawnDueToInstallment = isTrulyOverdrawn && installmentExp > 0 && regularExp <= estimatedCurrentIncome;
 
     const liquidAssets = accounts
         .filter(a => (a.type === 'cash' || a.type === 'bank' || a.type === 'electronic') && !a.isArchived)
@@ -81,13 +65,16 @@ export const AssetsTab = ({
         aiMessage = `🛑 生存紅線警告：永豐與大戶餘額 ($${fmt(mainPower)}) 已不夠支付本月剩餘的固定帳單 ($${fmt(thisMonthRemainingFixedCost)})！在月底薪水入帳前，請絕對停止非必要花費！`;
         aiIcon = "alert-octagon"; aiColor = "bg-rose-50 text-rose-600 border-rose-200 ring-1 ring-rose-200";
     } else if (cardWarnings.length > 0) {
-        aiMessage = `⚠️ 卡費轉帳提醒：以下專戶餘額不足以扣繳「本期卡費」，請記得於繳款日前安排轉帳 👉 ${cardWarnings.join('、')}。`;
+        aiMessage = `⚠️ 卡費轉帳提醒：以下專戶餘額不足以扣繳「已出帳本期卡費」，請記得於繳款日前安排轉帳 👉 ${cardWarnings.join('、')}。`;
         aiIcon = "bell-ring"; aiColor = "bg-orange-50 text-orange-600 border-orange-200";
+    } else if (isOverdrawnDueToInstallment) {
+        aiMessage = `💳 本月含既定分期款 ($${fmt(installmentExp)})，總花費 ($${fmt(stats.exp)}) 暫超上月收入水準；日常變動消費為 $${fmt(regularExp)}（仍在安全範圍），請留意預留卡費扣款即可。`;
+        aiIcon = "calendar-clock"; aiColor = "bg-amber-50 text-amber-700 border-amber-200";
     } else if (isTrulyOverdrawn) {
-        aiMessage = `📉 本月花費 ($${fmt(stats.exp)}) 已超出「上月總收入」水準！建議立刻檢視「${analysisData.chart[0]?.name || '最大'}」類別，控制後續支出。`;
+        aiMessage = `📉 本月日常消費 ($${fmt(regularExp)}) 加上分期共 $${fmt(stats.exp)}，已超出「上月總收入」水準！建議檢視「${analysisData.chart[0]?.name || '最大'}」類別，控制後續支出。`;
         aiIcon = "alert-triangle"; aiColor = "bg-rose-50 text-rose-600 border-rose-200";
     } else if (isTemporarilyNegative) {
-        aiMessage = `目前帳面暫時透支 $${fmt(stats.exp - stats.inc)}，但以您平時的薪資水準來看，資金仍在安全範圍，請安心生活。`;
+        aiMessage = `目前帳面暫時透支 $${fmt(stats.exp - stats.inc)}${installmentExp > 0 ? `（含本月分期 $${fmt(installmentExp)}）` : ''}，以您平時的薪資水準來看資金仍在安全範圍，請安心生活。`;
         aiIcon = "coffee"; aiColor = "bg-blue-50 text-blue-600 border-blue-200";
     } else {
         aiMessage = `✅ 財務狀態極佳！各專戶餘額充足，本期卡費防護網正常運作中。保持目前的儲蓄節奏，離退休目標會越來越近！`;
@@ -170,6 +157,11 @@ export const AssetsTab = ({
                 <div>
                     <p className="text-sm text-stone-500 font-bold">總資產 (TWD)</p>
                     <h2 className="text-3xl font-black text-stone-800 tabular-nums">${fmt(stats.totalAsset)}</h2>
+                    {stats.totalFutureInstallmentsTwd > 0 && (
+                        <p className="text-[11px] text-stone-400 font-bold tabular-nums mt-0.5">
+                            未到期分期 -${fmt(stats.totalFutureInstallmentsTwd)}（扣除後淨值 ${fmt(stats.totalAsset - stats.totalFutureInstallmentsTwd)}）
+                        </p>
+                    )}
                 </div>
                 <button onClick={() => openAccModalCorrect(null)}>
                     <Icon name="plus-circle" className="text-rose-500" size={32}/>
@@ -263,6 +255,7 @@ export const AssetsTab = ({
                         <span className="bg-white/60 px-2 py-1 rounded">流動資產: ${fmt(liquidAssets)}</span>
                         <span className="bg-white/60 px-2 py-1 rounded">大戶+永豐活水: ${fmt(mainPower)}</span>
                         <span className="bg-white/60 px-2 py-1 rounded">本月剩餘固定扣款: ${fmt(thisMonthRemainingFixedCost)}</span>
+                        {installmentExp > 0 && <span className="bg-white/60 px-2 py-1 rounded">本月分期: ${fmt(installmentExp)}</span>}
                     </div>
                 </div>
             </div>
@@ -334,6 +327,17 @@ export const AssetsTab = ({
                             </p>
                             
                             {acc.currency!=='TWD' && <p className="text-xs text-stone-400 font-bold tabular-nums ml-7">≈ TWD ${fmt(Math.round((stats.bals[acc.id]||0) * (exchangeRates[acc.currency]||1)))}</p>}
+                            {acc.type === 'credit' && stats.creditSummaries?.[acc.id] && (() => {
+                                const cs = stats.creditSummaries[acc.id];
+                                if (cs.billedUnpaid <= 0 && cs.unbilledCurrent <= 0 && cs.futureInstallments <= 0) return null;
+                                return (
+                                    <div className="mt-2 pt-2 border-t border-stone-100 flex flex-wrap gap-1.5 text-[10px] font-bold ml-7 mr-6 tabular-nums">
+                                        {cs.billedUnpaid > 0 && <span className="bg-rose-50 text-rose-600 px-2 py-0.5 rounded">已出帳待繳 ${fmt(cs.billedUnpaid)}</span>}
+                                        {cs.unbilledCurrent > 0 && <span className="bg-stone-100 text-stone-600 px-2 py-0.5 rounded">本期未出帳 ${fmt(cs.unbilledCurrent)}</span>}
+                                        {cs.futureInstallments > 0 && <span className="bg-amber-50 text-amber-700 px-2 py-0.5 rounded">未到期分期 ${fmt(cs.futureInstallments)}</span>}
+                                    </div>
+                                );
+                            })()}
                             {acc.type === 'invest' && (
                                 <div className="mt-2 pt-2 border-t flex justify-between items-center text-xs ml-7 mr-6" onClick={e => e.stopPropagation()}>
                                     <span className="text-stone-400 flex items-center gap-1 font-bold flex-wrap">

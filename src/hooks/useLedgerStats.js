@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
-// 引入常數 (請確認 ../constants 路徑正確，若是同一層請改為 ./constants)
-import { CATEGORY_COLORS, FALLBACK_COLORS, OFFSET_ACCOUNT_ID } from '../constants'; 
+import { CATEGORY_COLORS, FALLBACK_COLORS, OFFSET_ACCOUNT_ID } from '../constants';
+import { getLocalToday, compareTransactionsAsc, isInstallmentTx, calculateCreditCardSummary } from '../utils'; 
 
 // 共用工具：計算基礎幣別金額
 export const getBaseAmt = (tx, accs, rates) => {
@@ -16,16 +16,20 @@ export const useLedgerStats = ({
     currentBook, currentLedgerMonth,
     monthlyBudget, retirement,
     homeFilter, analysisMode, analysisType, categories,
-    viewingAccount, accountDetailMonth
+    viewingAccount, accountDetailMonth,
+    assetSnapshots = {}
 }) => {
 
-    // 1. 核心資產與餘額計算
+    // 1. 核心資產與餘額計算（A口徑：帳戶餘額只計入截至今日 <= today 的已發生交易，未到期分期獨立統計）
     const stats = useMemo(() => {
-        const bals = {}; 
+        const todayStr = getLocalToday();
+        const bals = {};
+        const futureInstallmentsByAcc = {};
         accounts.forEach(a => {
             let init = parseFloat(a.initialBalance) || 0;
             if ((a.type === 'credit' || a.type === 'payable') && init > 0) init = -init;
             bals[a.id] = init;
+            futureInstallmentsByAcc[a.id] = 0;
         });
         const advanceMap = {}; 
         transactions.forEach(t => { if (t.type === 'advance') advanceMap[t.id] = { ...t, repaid: 0, remaining: parseFloat(t.amount) }; });
@@ -39,29 +43,62 @@ export const useLedgerStats = ({
         let debt = 0;
         Object.values(advanceMap).forEach(a => { if (!a.isSettled && a.remaining > 0.1) debt += a.remaining; });
         
-        let totalAsset=0, inc=0, exp=0;
+        let totalAsset = 0, inc = 0, exp = 0, installmentExp = 0;
         transactions.forEach(t => {
-            const amt = parseFloat(t.amount)||0;
-            if (t.accountId !== OFFSET_ACCOUNT_ID && t.toAccountId !== OFFSET_ACCOUNT_ID) { 
-                if (t.type==='income'||t.type==='repayment') if(bals[t.accountId]!=null) bals[t.accountId]+=amt;
-                if (t.type==='expense'||t.type==='advance') if(bals[t.accountId]!=null) bals[t.accountId]-=amt;
-                if (t.type==='transfer') { if(bals[t.accountId]!=null) bals[t.accountId]-=amt; if(bals[t.toAccountId]!=null) bals[t.toAccountId]+=(t.toAmount?parseFloat(t.toAmount):amt); }
-            }
+            const amt = parseFloat(t.amount) || 0;
             const txDate = String(t.date || '');
+            const isFuture = txDate > todayStr;
+
+            if (t.accountId !== OFFSET_ACCOUNT_ID && t.toAccountId !== OFFSET_ACCOUNT_ID) {
+                if (!isFuture) {
+                    if (t.type==='income'||t.type==='repayment') if(bals[t.accountId]!=null) bals[t.accountId]+=amt;
+                    if (t.type==='expense'||t.type==='advance') if(bals[t.accountId]!=null) bals[t.accountId]-=amt;
+                    if (t.type==='transfer') { if(bals[t.accountId]!=null) bals[t.accountId]-=amt; if(bals[t.toAccountId]!=null) bals[t.toAccountId]+=(t.toAmount?parseFloat(t.toAmount):amt); }
+                } else if ((t.type === 'expense' || t.type === 'advance') && futureInstallmentsByAcc[t.accountId] != null) {
+                    futureInstallmentsByAcc[t.accountId] += amt;
+                }
+            }
             if ((t.bookId||'main') === currentBook.id && txDate.startsWith(currentLedgerMonth)) {
                 const baseAmt = getBaseAmt(t, accounts, exchangeRates); 
                 if (t.type==='income') inc += baseAmt;
-                if (t.type==='expense') exp += baseAmt;
+                if (t.type==='expense') {
+                    exp += baseAmt;
+                    if (isInstallmentTx(t)) installmentExp += baseAmt;
+                }
             }
         });
-        accounts.forEach(a => { 
-            if(a.includeInTotal !== false) { 
-                let v = (a.type==='invest' && a.marketValue) ? parseFloat(a.marketValue) : (bals[a.id]||0); 
-                if(a.currency!=='TWD') v *= (exchangeRates[a.currency]||1); 
-                totalAsset+=v; 
-            } 
+
+        let totalFutureInstallmentsTwd = 0;
+        let investMarketValueTwd = 0;
+        const creditSummaries = {};
+        accounts.forEach(a => {
+            const rate = a.currency !== 'TWD' ? (exchangeRates[a.currency] || 1) : 1;
+            if (a.type === 'credit') {
+                creditSummaries[a.id] = calculateCreditCardSummary(a, transactions, todayStr);
+            }
+            if (a.includeInTotal !== false) {
+                let v = (a.type==='invest' && a.marketValue) ? parseFloat(a.marketValue) : (bals[a.id]||0);
+                totalAsset += v * rate;
+                if (a.type === 'invest') investMarketValueTwd += v * rate;
+                totalFutureInstallmentsTwd += (futureInstallmentsByAcc[a.id] || 0) * rate;
+            }
         });
-        return { bals, advanceMap, debt, totalAsset, inc, exp };
+
+        const regularExp = Math.max(0, exp - installmentExp);
+        return {
+            bals,
+            advanceMap,
+            debt,
+            totalAsset,
+            investMarketValueTwd,
+            inc,
+            exp,
+            installmentExp,
+            regularExp,
+            futureInstallmentsByAcc,
+            totalFutureInstallmentsTwd,
+            creditSummaries
+        };
     }, [accounts, transactions, currentLedgerMonth, currentBook, exchangeRates]);
     
     // 2. 退休進度計算
@@ -246,20 +283,21 @@ export const useLedgerStats = ({
         return last6Months;
     }, [transactions, currentBook, accounts, exchangeRates]);
     
-    // 8. 帳戶明細與對帳資料
+    // 8. 帳戶明細與對帳資料（嚴格一致排序 + 截至今日餘額 + 信用卡帳單拆分）
     const accountDetailData = useMemo(() => {
         if (!viewingAccount) return null;
-        const related = transactions.filter(t => t.accountId === viewingAccount.id || t.toAccountId === viewingAccount.id);
-        related.sort((a, b) => {
-            if (a.date !== b.date) return a.date > b.date ? 1 : -1;
-            return (a.createdAt || '') > (b.createdAt || '') ? 1 : -1;
-        });
+        const todayStr = getLocalToday();
+        const related = transactions
+            .filter(t => t.accountId === viewingAccount.id || t.toAccountId === viewingAccount.id)
+            .sort(compareTransactionsAsc);
 
         let balance = parseFloat(viewingAccount.initialBalance) || 0;
         if ((viewingAccount.type === 'credit' || viewingAccount.type === 'payable') && balance > 0) balance = -balance;
+        let asOfTodayBalance = balance;
         
         const withBalance = related.map(t => {
-            const amt = parseFloat(t.amount);
+            const amt = parseFloat(t.amount) || 0;
+            const isFuture = String(t.date || '') > todayStr;
             let change = 0; let type = 'neutral';
             if (t.accountId === viewingAccount.id) {
                 if (t.type === 'expense' || t.type === 'advance') { balance -= amt; change = -amt; type = 'expense'; } 
@@ -268,7 +306,8 @@ export const useLedgerStats = ({
             } else if (t.toAccountId === viewingAccount.id && t.type === 'transfer') {
                 const inAmt = t.toAmount ? parseFloat(t.toAmount) : amt; balance += inAmt; change = inAmt; type = 'transfer_in';
             }
-            return { ...t, balanceSnapshot: balance, change, displayType: type };
+            if (!isFuture) asOfTodayBalance = balance;
+            return { ...t, balanceSnapshot: balance, change, displayType: type, isFuture };
         });
 
         let monthTxs = [];
@@ -286,12 +325,8 @@ export const useLedgerStats = ({
             monthTxs = withBalance.filter(t => String(t.date || '').startsWith(accountDetailMonth));
         }
 
-        const displayList = [...monthTxs].sort((a, b) => {
-            const dateA = String(a.date || ''); const dateB = String(b.date || '');
-            if (dateA !== dateB) return dateB.localeCompare(dateA);
-            const timeA = String(a.createdAt || ''); const timeB = String(b.createdAt || '');
-            return timeB.localeCompare(timeA);
-        });
+        // 嚴格反轉 withBalance 順序，確保同日內逐筆餘額由下往上精準對應
+        const displayList = [...monthTxs].reverse();
 
         let mIncome = 0, mExpense = 0, mTrans = 0;
         monthTxs.forEach(t => {
@@ -306,11 +341,129 @@ export const useLedgerStats = ({
             if (lastGroup && lastGroup.date === tx.date) lastGroup.txs.push(tx);
             else groupedList.push({ date: tx.date, txs: [tx] });
         });
-        return { displayList, groupedList, stats: { mIncome, mExpense, mTrans }, currentBalance: balance, cycleRange };
+
+        const creditSummary = viewingAccount.type === 'credit'
+            ? calculateCreditCardSummary(viewingAccount, transactions, todayStr)
+            : null;
+
+        return {
+            displayList,
+            groupedList,
+            stats: { mIncome, mExpense, mTrans },
+            currentBalance: asOfTodayBalance,
+            projectedBalance: balance,
+            creditSummary,
+            cycleRange
+        };
     }, [viewingAccount, transactions, accountDetailMonth]);
+
+    // 9. 近 12 個月總資產成長曲線（優先採用已存月度快照，無快照的歷史月由實際帳務自動推估）
+    const assetTrendData = useMemo(() => {
+        const today = new Date();
+        const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
+        const months = [];
+        // 多取 1 個月（共 13 個月）以計算第 1 個顯示月的月增額
+        for (let i = 12; i >= 0; i--) {
+            const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
+            const y = d.getFullYear();
+            const m = d.getMonth() + 1;
+            const mStr = `${y}-${String(m).padStart(2, '0')}`;
+            const endDay = new Date(y, m, 0).getDate();
+            const endDateStr = `${mStr}-${String(endDay).padStart(2, '0')}`;
+            months.push({ month: mStr, label: `${m}月`, endDateStr });
+        }
+
+        // 先算每個月的帳面收支淨儲蓄（用於歸因：資產成長 = 本月淨存 + 投資漲跌/其他）
+        const monthlySavingsMap = {};
+        transactions.forEach(t => {
+            if ((t.bookId || 'main') !== currentBook.id) return;
+            const m = String(t.date || '').substring(0, 7);
+            if (!monthlySavingsMap[m]) monthlySavingsMap[m] = 0;
+            const baseAmt = getBaseAmt(t, accounts, exchangeRates);
+            if (t.type === 'income') monthlySavingsMap[m] += baseAmt;
+            else if (t.type === 'expense') monthlySavingsMap[m] -= baseAmt;
+        });
+
+        // 依各月底日期推估未存快照月份的帳面總資產
+        const estimateAssetAt = (endDateStr) => {
+            const bals = {};
+            accounts.forEach(a => {
+                let init = parseFloat(a.initialBalance) || 0;
+                if ((a.type === 'credit' || a.type === 'payable') && init > 0) init = -init;
+                bals[a.id] = init;
+            });
+            transactions.forEach(t => {
+                if (t.accountId === OFFSET_ACCOUNT_ID || t.toAccountId === OFFSET_ACCOUNT_ID) return;
+                const txDate = String(t.date || '');
+                if (!txDate || txDate > endDateStr) return;
+                const amt = parseFloat(t.amount) || 0;
+                if (t.type === 'income' || t.type === 'repayment') { if (bals[t.accountId] != null) bals[t.accountId] += amt; }
+                else if (t.type === 'expense' || t.type === 'advance') { if (bals[t.accountId] != null) bals[t.accountId] -= amt; }
+                else if (t.type === 'transfer') {
+                    if (bals[t.accountId] != null) bals[t.accountId] -= amt;
+                    if (bals[t.toAccountId] != null) bals[t.toAccountId] += (t.toAmount ? parseFloat(t.toAmount) : amt);
+                }
+            });
+            let total = 0;
+            let investVal = 0;
+            accounts.forEach(a => {
+                if (a.includeInTotal === false) return;
+                const rate = a.currency !== 'TWD' ? (exchangeRates[a.currency] || 1) : 1;
+                const val = (bals[a.id] || 0) * rate;
+                total += val;
+                if (a.type === 'invest') investVal += val;
+            });
+            return { totalAsset: Math.round(total), investValue: Math.round(investVal) };
+        };
+
+        const rawSeries = months.map(item => {
+            const snap = assetSnapshots?.[item.month];
+            if (item.month === currentMonthStr) {
+                return {
+                    ...item,
+                    totalAsset: Math.round(stats.totalAsset),
+                    investValue: Math.round(stats.investMarketValueTwd || 0),
+                    source: 'live',
+                    savings: Math.round(monthlySavingsMap[item.month] || 0)
+                };
+            }
+            if (snap && Number.isFinite(parseFloat(snap.totalAsset))) {
+                return {
+                    ...item,
+                    totalAsset: Math.round(parseFloat(snap.totalAsset)),
+                    investValue: Number.isFinite(parseFloat(snap.investValue)) ? Math.round(parseFloat(snap.investValue)) : null,
+                    source: snap.manual ? 'manual' : 'snapshot',
+                    savings: Math.round(monthlySavingsMap[item.month] || 0)
+                };
+            }
+            const est = estimateAssetAt(item.endDateStr);
+            return {
+                ...item,
+                totalAsset: est.totalAsset,
+                investValue: est.investValue,
+                source: 'estimated',
+                savings: Math.round(monthlySavingsMap[item.month] || 0)
+            };
+        });
+
+        // 計算逐月資產成長與拆解（淨存 vs 投資漲跌／調整），最後回傳近 12 個月
+        return rawSeries.slice(1).map((cur, idx) => {
+            const prev = rawSeries[idx];
+            const delta = cur.totalAsset - prev.totalAsset;
+            const deltaPct = prev.totalAsset > 0 ? (delta / prev.totalAsset) * 100 : null;
+            const investOrOtherDelta = delta - cur.savings;
+            return {
+                ...cur,
+                prevAsset: prev.totalAsset,
+                delta,
+                deltaPct,
+                investOrOtherDelta
+            };
+        });
+    }, [accounts, transactions, exchangeRates, currentBook.id, assetSnapshots, stats.totalAsset, stats.investMarketValueTwd]);
 
     return {
         stats, retireProgress, retirementInsight, homeInsight,
-        analysisData, groupedTransactions, trendData, accountDetailData
+        analysisData, groupedTransactions, trendData, accountDetailData, assetTrendData
     };
 };

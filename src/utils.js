@@ -283,3 +283,92 @@ export const decomposeSettlementLegs = (legs = []) => {
         incomes
     };
 };
+
+// 嚴格一致的交易排序（由舊到新），解決同日內逐筆餘額與清單順序不一致問題
+export const compareTransactionsAsc = (a, b) => {
+    const dateA = String(a?.date || '');
+    const dateB = String(b?.date || '');
+    if (dateA !== dateB) return dateA.localeCompare(dateB);
+    const timeA = String(a?.createdAt || '');
+    const timeB = String(b?.createdAt || '');
+    if (timeA !== timeB) return timeA.localeCompare(timeB);
+    return String(a?.id || '').localeCompare(String(b?.id || ''));
+};
+
+// 判斷是否為分期交易（依備註 (x/y期) 格式）
+export const isInstallmentTx = (tx) => /\(\d+\/\d+期\)/.test(String(tx?.note || ''));
+
+// 計算單張信用卡的精準帳務拆分（A口徑：以 todayStr 為基準）
+// 輸出：{ lastClosingDateStr, billedUnpaid, unbilledCurrent, futureInstallments, scheduledPayments, asOfTodayBalance }
+export const calculateCreditCardSummary = (acc, transactions = [], todayStr = getLocalToday()) => {
+    const cDay = parseInt(acc?.closingDay || 27);
+    const [tY, tM, tD] = todayStr.split('-').map(Number);
+
+    // 算出最近一次「已結帳」的結帳日 (嚴格早於今日，若今日 > 結帳日則為本月，否則為上月)
+    let closeYear = tY;
+    let closeMonth = tD > cDay ? tM : tM - 1;
+    if (closeMonth <= 0) {
+        closeMonth = 12;
+        closeYear -= 1;
+    }
+    const maxCloseDay = new Date(closeYear, closeMonth, 0).getDate();
+    const lastClosingDateStr = `${closeYear}-${String(closeMonth).padStart(2, '0')}-${String(Math.min(cDay, maxCloseDay)).padStart(2, '0')}`;
+
+    let initBal = parseFloat(acc?.initialBalance) || 0;
+    if ((acc?.type === 'credit' || acc?.type === 'payable') && initBal > 0) initBal = -initBal;
+
+    let balanceAtLastClosing = initBal;
+    let paymentsAfterClosing = 0;
+    let unbilledCurrent = 0;
+    let futureInstallments = 0;
+    let scheduledPayments = 0;
+
+    transactions.forEach(t => {
+        if (!t || (t.accountId !== acc.id && t.toAccountId !== acc.id)) return;
+        const txDate = String(t.date || '');
+        const amt = parseFloat(t.amount) || 0;
+
+        // 計算對這張卡的餘額變動
+        let delta = 0;
+        let isPaymentIn = false;
+        if (t.accountId === acc.id) {
+            if (t.type === 'expense' || t.type === 'advance') delta = -amt;
+            else if (t.type === 'income' || t.type === 'repayment') delta = amt;
+            else if (t.type === 'transfer') delta = -amt;
+        } else if (t.toAccountId === acc.id && t.type === 'transfer') {
+            delta = t.toAmount ? (parseFloat(t.toAmount) || 0) : amt;
+            isPaymentIn = true;
+        }
+
+        if (txDate <= lastClosingDateStr) {
+            balanceAtLastClosing += delta;
+        } else if (txDate <= todayStr) {
+            if (isPaymentIn) {
+                paymentsAfterClosing += delta;
+            } else {
+                // 結帳日後～今日的新增消費（扣掉刷退）
+                unbilledCurrent += (-delta);
+            }
+        } else {
+            // 未來日期（未到期分期或預約繳款）
+            if (isPaymentIn) {
+                scheduledPayments += delta;
+            } else if (delta < 0) {
+                futureInstallments += Math.abs(delta);
+            }
+        }
+    });
+
+    const billedAtClosing = Math.max(0, -balanceAtLastClosing);
+    const billedUnpaid = Math.max(0, parseFloat((billedAtClosing - paymentsAfterClosing).toFixed(2)));
+    const asOfTodayBalance = parseFloat((balanceAtLastClosing + paymentsAfterClosing - unbilledCurrent).toFixed(2));
+
+    return {
+        lastClosingDateStr,
+        billedUnpaid,
+        unbilledCurrent: parseFloat(Math.max(0, unbilledCurrent).toFixed(2)),
+        futureInstallments: parseFloat(futureInstallments.toFixed(2)),
+        scheduledPayments: parseFloat(scheduledPayments.toFixed(2)),
+        asOfTodayBalance
+    };
+};

@@ -28,7 +28,7 @@ export const TransactionList = ({
                             </div>
                             <div className="bg-white rounded-xl shadow-sm border border-stone-100 overflow-hidden">
                                 {group.txs.map((tx, idx) => (
-                                    <div key={tx.id} onClick={() => openTxModal(tx.type, tx)} className={`p-3 flex justify-between items-center cursor-pointer hover:bg-stone-50 group ${idx !== group.txs.length - 1 ? 'border-b border-stone-100' : ''}`}>
+                                    <div key={tx.id} onClick={() => openTxModal(tx.type, tx)} className={`p-3 flex justify-between items-center cursor-pointer hover:bg-stone-50 group ${idx !== group.txs.length - 1 ? 'border-b border-stone-100' : ''} ${tx.isFuture ? 'bg-amber-50/30 opacity-80' : ''}`}>
                                         <div className="flex items-center gap-3 overflow-hidden min-w-0">
                                             {isReconcileMode && (
                                                 <div onClick={(e) => { e.stopPropagation(); toggleReconcile(tx.id, tx.isReconciled, e); }} className={`shrink-0 w-6 h-6 rounded-full border-2 flex items-center justify-center transition-colors cursor-pointer hover:scale-110 active:scale-95 ${tx.isReconciled ? 'bg-emerald-500 border-emerald-500 text-white' : 'border-stone-300 text-transparent hover:border-emerald-400'}`}>
@@ -49,6 +49,11 @@ export const TransactionList = ({
                                                         {tx.type === 'advance' ? `代墊: ${tx.debtor}` : (tx.category || '未分類')}
                                                         {tx.subCategory && <span className="text-xs text-stone-400 ml-1 font-normal">({tx.subCategory})</span>}
                                                     </p>
+                                                    {tx.isFuture && (
+                                                        <span className="text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 bg-amber-100 text-amber-700">
+                                                            未到期
+                                                        </span>
+                                                    )}
                                                     {tx.stockTrade && (
                                                         <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 tabular-nums ${tx.stockTrade.action === 'buy' ? 'bg-indigo-50 text-indigo-600 border border-indigo-100' : 'bg-amber-50 text-amber-700 border border-amber-100'}`}>
                                                             {tx.stockTrade.symbol} {tx.stockTrade.action === 'buy' ? '+' : '-'}{safeNum(tx.stockTrade.shares)}股

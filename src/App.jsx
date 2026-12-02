@@ -10,6 +10,7 @@ import { CategoryListModal, CategoryEditModal } from './components/CategoryModal
 import { RetireModal } from './components/RetireModal';
 import { ExchangeRateModal } from './components/ExchangeRateModal';
 import { MarketValueModal } from './components/MarketValueModal';
+import { AssetSnapshotModal } from './components/AssetSnapshotModal';
 import { SettleModal } from './components/SettleModal';
 import { NavBtn, Header } from './components/Layout';
 import { useLedgerStats, getBaseAmt } from './hooks/useLedgerStats';
@@ -36,6 +37,7 @@ function App() {
     const [recurring, setRecurring] = useState([]);
     const [retirement, setRetirement] = useState({ currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2 });
     const [exchangeRates, setExchangeRates] = useState(DEFAULT_RATES);
+    const [assetSnapshots, setAssetSnapshots] = useState({});
     const [monthlyBudget, setMonthlyBudget] = useState(30000);
     const [books, setBooks] = useState([]);
     const [currentBook, setCurrentBook] = useState({ id:'main', name:'日常帳本', currency:'TWD' });
@@ -96,6 +98,7 @@ function App() {
     const appId = 'my-cloud-ledger-pro';
     const dragItem = useRef(null);
     const dragOverItem = useRef(null);
+    const lastSavedSnapshotKey = useRef('');
 
     const saveData = async (col, data, id=null) => {
         if (!user || !fbRef.current || !dbRef.current) return;
@@ -335,6 +338,10 @@ function App() {
             }),
             fbRef.current.onSnapshot(fbRef.current.doc(userRef, 'settings', 'retirement'), d => { 
                 if(d.exists()) setRetirement(d.data()); 
+            }),
+            fbRef.current.onSnapshot(fbRef.current.doc(userRef, 'settings', 'assetHistory'), d => {
+                if (d.exists()) setAssetSnapshots(d.data().snapshots || {});
+                else setAssetSnapshots({});
             }),
             fbRef.current.onSnapshot(fbRef.current.collection(userRef, 'recurring'), s => {
                 const r = s.docs.map(d=>({id:d.id,...d.data()}));
@@ -903,14 +910,85 @@ function App() {
     
     const {
         stats, retireProgress, retirementInsight, homeInsight,
-        analysisData, groupedTransactions, trendData, accountDetailData
+        analysisData, groupedTransactions, trendData, accountDetailData, assetTrendData
     } = useLedgerStats({
         transactions, accounts, exchangeRates,
         currentBook, currentLedgerMonth,
         monthlyBudget, retirement,
         homeFilter, analysisMode, analysisType, categories,
-        viewingAccount, accountDetailMonth
+        viewingAccount, accountDetailMonth,
+        assetSnapshots
     });
+
+    // 自動背景保存「當月」總資產快照（數值變動時防抖 1.5 秒寫入，避免重複寫入）
+    useEffect(() => {
+        if (!user || !sdkReady || accounts.length === 0) return;
+        const curMonth = getLocalMonth();
+        const roundedTotal = Math.round(stats.totalAsset || 0);
+        const roundedInvest = Math.round(stats.investMarketValueTwd || 0);
+        const snapKey = `${curMonth}:${roundedTotal}:${roundedInvest}`;
+        const existing = assetSnapshots?.[curMonth];
+
+        if (
+            lastSavedSnapshotKey.current === snapKey ||
+            (existing && Math.round(parseFloat(existing.totalAsset) || 0) === roundedTotal && Math.round(parseFloat(existing.investValue) || 0) === roundedInvest)
+        ) {
+            lastSavedSnapshotKey.current = snapKey;
+            return;
+        }
+
+        const timer = setTimeout(async () => {
+            try {
+                const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+                await fbRef.current.setDoc(
+                    fbRef.current.doc(userRef, 'settings', 'assetHistory'),
+                    {
+                        snapshots: {
+                            [curMonth]: {
+                                totalAsset: roundedTotal,
+                                investValue: roundedInvest,
+                                updatedAt: getLocalToday(),
+                                manual: false
+                            }
+                        }
+                    },
+                    { merge: true }
+                );
+                lastSavedSnapshotKey.current = snapKey;
+            } catch (err) {
+                console.log('自動儲存月度資產快照失敗:', err);
+            }
+        }, 1500);
+
+        return () => clearTimeout(timer);
+    }, [user, sdkReady, accounts.length, stats.totalAsset, stats.investMarketValueTwd, assetSnapshots]);
+
+    const handleSaveAssetSnapshot = async (monthStr, totalAssetVal, investValueVal = null) => {
+        if (!user || !fbRef.current || !dbRef.current) return;
+        const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+        const entry = {
+            totalAsset: Math.round(totalAssetVal),
+            updatedAt: getLocalToday(),
+            manual: true
+        };
+        if (investValueVal !== null) entry.investValue = Math.round(investValueVal);
+        await fbRef.current.setDoc(
+            fbRef.current.doc(userRef, 'settings', 'assetHistory'),
+            { snapshots: { [monthStr]: entry } },
+            { merge: true }
+        );
+    };
+
+    const handleDeleteAssetSnapshot = async (monthStr) => {
+        if (!user || !fbRef.current || !dbRef.current) return;
+        const nextSnapshots = { ...assetSnapshots };
+        delete nextSnapshots[monthStr];
+        const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+        await fbRef.current.setDoc(
+            fbRef.current.doc(userRef, 'settings', 'assetHistory'),
+            { snapshots: nextSnapshots }
+        );
+    };
 
     const handleRecurringSave = async () => {
         if(!recForm.name || !recForm.amount) { alert("請輸入名稱與金額"); return; }
@@ -1293,7 +1371,7 @@ function App() {
                         <div className="bg-stone-800 rounded-xl p-6 text-white shadow-lg">
                             <div className="flex justify-between items-start mb-4">
                                 <div>
-                                    <p className="text-xs text-stone-400 mb-1">當前餘額</p>
+                                    <p className="text-xs text-stone-400 mb-1">當前餘額（截至今日）</p>
                                     <h2 className="text-3xl font-black tabular-nums">${maskAmt(accountDetailData && accountDetailData.currentBalance, isPrivacyMode)}</h2>
                                 </div>
                                 
@@ -1303,10 +1381,9 @@ function App() {
                                             const defaultBank = accounts.find(a => a.name.includes('永豐') && !a.isArchived) 
                                                                 || accounts.find(a => a.type === 'bank' && !a.isArchived)
                                                                 || accounts.find(a => a.type === 'cash' && !a.isArchived);
-                                            let billAmount = 0;
-                                            if (accountDetailData && accountDetailData.displayList && accountDetailData.displayList.length > 0) {
-                                                billAmount = Math.abs(accountDetailData.displayList[0].balanceSnapshot);
-                                            }
+                                            const billed = accountDetailData?.creditSummary?.billedUnpaid || 0;
+                                            const fallbackAmt = Math.max(0, -(accountDetailData?.currentBalance || 0));
+                                            const billAmount = billed > 0 ? billed : fallbackAmt;
                                             setTxForm({
                                                 type: 'transfer', amount: billAmount, accountId: defaultBank ? defaultBank.id : '', toAccountId: viewingAccount.id, 
                                                 category: '轉帳', subCategory: '', date: getLocalToday(), note: `信用卡繳款 (${accountDetailMonth})`, bookId: currentBook.id
@@ -1319,6 +1396,23 @@ function App() {
                                     </button>
                                 )}
                             </div>
+
+                            {viewingAccount.type === 'credit' && accountDetailData?.creditSummary && (
+                                <div className="grid grid-cols-3 gap-2 text-center text-xs mb-3 pb-3 border-b border-white/10">
+                                    <div className="bg-rose-500/20 border border-rose-400/20 p-2 rounded-lg">
+                                        <p className="text-rose-200/80 mb-0.5 text-[10px]">已出帳待繳</p>
+                                        <p className="font-black text-rose-300 tabular-nums">${maskAmt(accountDetailData.creditSummary.billedUnpaid, isPrivacyMode)}</p>
+                                    </div>
+                                    <div className="bg-white/10 p-2 rounded-lg">
+                                        <p className="text-stone-400 mb-0.5 text-[10px]">本期未出帳</p>
+                                        <p className="font-black text-white tabular-nums">${maskAmt(accountDetailData.creditSummary.unbilledCurrent, isPrivacyMode)}</p>
+                                    </div>
+                                    <div className="bg-amber-500/15 border border-amber-400/20 p-2 rounded-lg">
+                                        <p className="text-amber-200/80 mb-0.5 text-[10px]">未到期分期</p>
+                                        <p className="font-black text-amber-300 tabular-nums">${maskAmt(accountDetailData.creditSummary.futureInstallments, isPrivacyMode)}</p>
+                                    </div>
+                                </div>
+                            )}
                             
                             <div className="grid grid-cols-3 gap-2 text-center text-xs">
                                 <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">收入</p><p className="font-bold text-emerald-400">+${maskAmt(accountDetailData && accountDetailData.stats.mIncome, isPrivacyMode)}</p></div>
@@ -1416,10 +1510,11 @@ function App() {
                                 currentLedgerMonth={currentLedgerMonth} setCurrentLedgerMonth={setCurrentLedgerMonth}
                                 changeMonthStep={changeMonthStep} analysisMode={analysisMode} setAnalysisMode={setAnalysisMode}
                                 analysisType={analysisType} setAnalysisType={setAnalysisType}
-                                analysisData={analysisData} trendData={trendData}
+                                analysisData={analysisData} trendData={trendData} assetTrendData={assetTrendData}
                                 expandedCategory={expandedCategory} setExpandedCategory={setExpandedCategory}
                                 expandedSubCategory={expandedSubCategory} setExpandedSubCategory={setExpandedSubCategory}
                                 openTxModal={openTxModal} accounts={accounts} exchangeRates={exchangeRates}
+                                setModal={setModal}
                                 isPrivacyMode={isPrivacyMode}
                             />
                         )}
@@ -1551,6 +1646,16 @@ function App() {
                     editTarget={editTarget} holdingForm={holdingForm} setHoldingForm={setHoldingForm} 
                     newMarketValue={newMarketValue} setNewMarketValue={setNewMarketValue} 
                     exchangeRates={exchangeRates} handleUpdateMarketValue={handleUpdateMarketValue} setModal={setModal} 
+                />
+            )}
+
+            {modal === 'assetSnapshot' && (
+                <AssetSnapshotModal
+                    assetTrendData={assetTrendData}
+                    assetSnapshots={assetSnapshots}
+                    handleSaveAssetSnapshot={handleSaveAssetSnapshot}
+                    handleDeleteAssetSnapshot={handleDeleteAssetSnapshot}
+                    setModal={setModal}
                 />
             )}
 

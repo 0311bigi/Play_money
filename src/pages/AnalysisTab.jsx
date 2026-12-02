@@ -7,15 +7,28 @@ export const AnalysisTab = ({
     currentLedgerMonth, setCurrentLedgerMonth, changeMonthStep,
     analysisMode, setAnalysisMode,
     analysisType, setAnalysisType,
-    analysisData, trendData,
+    analysisData, trendData, assetTrendData = [],
     expandedCategory, setExpandedCategory,
     expandedSubCategory, setExpandedSubCategory,
     openTxModal, accounts, exchangeRates,
+    setModal,
     isPrivacyMode
 }) => {
     const [selectedTrendIdx, setSelectedTrendIdx] = useState(5);
     const [trendView, setTrendView] = useState('savings'); // 'savings' | 'inout'
+    const [assetRange, setAssetRange] = useState(6); // 6 | 12
+    const [selectedAssetIdx, setSelectedAssetIdx] = useState(null);
     const fmt = (val) => maskAmt(val, isPrivacyMode);
+
+    const visibleAssetData = assetTrendData.slice(-assetRange);
+    const activeAssetIdx = (selectedAssetIdx !== null && selectedAssetIdx < visibleAssetData.length)
+        ? selectedAssetIdx
+        : Math.max(0, visibleAssetData.length - 1);
+    const selectedAssetPoint = visibleAssetData[activeAssetIdx] || null;
+    const firstAssetPoint = visibleAssetData[0] || null;
+    const lastAssetPoint = visibleAssetData[visibleAssetData.length - 1] || null;
+    const rangeAssetDelta = (firstAssetPoint && lastAssetPoint) ? (lastAssetPoint.totalAsset - firstAssetPoint.totalAsset) : 0;
+    const rangeAssetDeltaPct = (firstAssetPoint && firstAssetPoint.totalAsset > 0) ? (rangeAssetDelta / firstAssetPoint.totalAsset) * 100 : null;
 
     const summary = analysisData.summary || {
         income: 0, expense: 0, savings: 0, savingRate: null,
@@ -101,6 +114,179 @@ export const AnalysisTab = ({
                     </span>
                 </div>
             </div>
+
+            {/* 總資產成長曲線（每月資產快照 + 淨存／投資歸因） */}
+            {visibleAssetData.length > 0 && selectedAssetPoint && (
+                <div className="bg-white rounded-xl p-5 shadow-sm border border-stone-100 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-bold text-stone-700 text-sm flex items-center gap-1.5">
+                            <Icon name="trending-up" size={16} className="text-rose-500"/> 總資產成長曲線
+                        </h3>
+                        <div className="flex items-center gap-1.5">
+                            <div className="flex bg-stone-100 p-0.5 rounded-lg text-[10px] font-bold">
+                                <button
+                                    type="button"
+                                    onClick={() => { setAssetRange(6); setSelectedAssetIdx(null); }}
+                                    className={`px-2 py-1 rounded-md transition-colors ${assetRange === 6 ? 'bg-white text-stone-800 shadow-sm' : 'text-stone-400'}`}
+                                >
+                                    6月
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => { setAssetRange(12); setSelectedAssetIdx(null); }}
+                                    className={`px-2 py-1 rounded-md transition-colors ${assetRange === 12 ? 'bg-white text-stone-800 shadow-sm' : 'text-stone-400'}`}
+                                >
+                                    12月
+                                </button>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setModal('assetSnapshot')}
+                                className="text-[11px] font-bold text-rose-500 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 rounded-lg transition-colors"
+                            >
+                                編輯快照
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* 選中月份資產明細與成長拆解 */}
+                    <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-100 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-bold text-stone-500 tabular-nums">
+                                    {selectedAssetPoint.month.replace('-', '年')}月 總資產
+                                </span>
+                                <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${selectedAssetPoint.source === 'live' ? 'bg-rose-100 text-rose-600' : selectedAssetPoint.source === 'estimated' ? 'bg-stone-200/70 text-stone-500' : 'bg-emerald-100 text-emerald-700'}`}>
+                                    {selectedAssetPoint.source === 'live' ? '即時' : selectedAssetPoint.source === 'estimated' ? '推估' : '快照'}
+                                </span>
+                            </div>
+                            <span className={`text-xs font-black tabular-nums ${selectedAssetPoint.delta >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
+                                單月 {isPrivacyMode ? '****' : `${selectedAssetPoint.delta >= 0 ? '+' : '-'}$${fmt(Math.abs(selectedAssetPoint.delta))}`}
+                                {selectedAssetPoint.deltaPct !== null ? ` (${selectedAssetPoint.deltaPct >= 0 ? '+' : ''}${selectedAssetPoint.deltaPct.toFixed(1)}%)` : ''}
+                            </span>
+                        </div>
+                        <div className="text-2xl font-black text-stone-800 tabular-nums">
+                            ${fmt(selectedAssetPoint.totalAsset)}
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-stone-200/60 text-[11px] font-bold tabular-nums">
+                            <div className="flex justify-between">
+                                <span className="text-stone-400">當月淨存</span>
+                                <span className={selectedAssetPoint.savings >= 0 ? 'text-emerald-600' : 'text-rose-500'}>
+                                    {isPrivacyMode ? '$****' : `${selectedAssetPoint.savings >= 0 ? '+' : '-'}$${fmt(Math.abs(selectedAssetPoint.savings))}`}
+                                </span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-stone-400">投資／其他</span>
+                                <span className={selectedAssetPoint.investOrOtherDelta >= 0 ? 'text-indigo-600' : 'text-rose-500'}>
+                                    {isPrivacyMode ? '$****' : `${selectedAssetPoint.investOrOtherDelta >= 0 ? '+' : '-'}$${fmt(Math.abs(selectedAssetPoint.investOrOtherDelta))}`}
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* SVG 折線面積圖（點擊節點切換檢視月份） */}
+                    {(() => {
+                        const vals = visibleAssetData.map(d => d.totalAsset);
+                        const minVal = Math.min(...vals);
+                        const maxVal = Math.max(...vals);
+                        const span = Math.max(1, maxVal - minVal);
+                        const padMin = minVal - span * 0.15;
+                        const padMax = maxVal + span * 0.15;
+                        const padSpan = Math.max(1, padMax - padMin);
+                        const W = 320;
+                        const H = 110;
+                        const padX = 16;
+                        const padTop = 14;
+                        const padBottom = 14;
+                        const usableW = W - padX * 2;
+                        const usableH = H - padTop - padBottom;
+
+                        const pts = visibleAssetData.map((d, i) => {
+                            const x = visibleAssetData.length === 1
+                                ? W / 2
+                                : padX + (i / (visibleAssetData.length - 1)) * usableW;
+                            const y = padTop + (1 - (d.totalAsset - padMin) / padSpan) * usableH;
+                            return { x, y, data: d, idx: i };
+                        });
+
+                        const linePath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+                        const areaPath = pts.length > 1
+                            ? `${linePath} L ${pts[pts.length - 1].x.toFixed(1)} ${H} L ${pts[0].x.toFixed(1)} ${H} Z`
+                            : '';
+                        const isGrowing = rangeAssetDelta >= 0;
+                        const strokeColor = isGrowing ? '#10b981' : '#f43f5e';
+                        const fillId = isGrowing ? 'assetGradUp' : 'assetGradDown';
+
+                        return (
+                            <div>
+                                <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-32 overflow-visible">
+                                    <defs>
+                                        <linearGradient id="assetGradUp" x1="0" y1="0" x2="0" y2="1">
+                                            <stop offset="0%" stopColor="#10b981" stopOpacity="0.28"/>
+                                            <stop offset="100%" stopColor="#10b981" stopOpacity="0.02"/>
+                                        </linearGradient>
+                                        <linearGradient id="assetGradDown" x1="0" y1="0" x2="0" y2="1">
+                                            <stop offset="0%" stopColor="#f43f5e" stopOpacity="0.25"/>
+                                            <stop offset="100%" stopColor="#f43f5e" stopOpacity="0.02"/>
+                                        </linearGradient>
+                                    </defs>
+                                    {areaPath && <path d={areaPath} fill={`url(#${fillId})`}/>}
+                                    {pts.length > 1 && (
+                                        <path d={linePath} fill="none" stroke={strokeColor} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
+                                    )}
+                                    {pts.map(p => {
+                                        const isSel = p.idx === activeAssetIdx;
+                                        return (
+                                            <g key={p.data.month} onClick={() => setSelectedAssetIdx(p.idx)} style={{ cursor: 'pointer' }}>
+                                                {/* 擴大手機點擊熱區 */}
+                                                <circle cx={p.x} cy={p.y} r="14" fill="transparent"/>
+                                                {isSel && (
+                                                    <circle cx={p.x} cy={p.y} r="7" fill={strokeColor} fillOpacity="0.2"/>
+                                                )}
+                                                <circle
+                                                    cx={p.x}
+                                                    cy={p.y}
+                                                    r={isSel ? '4.5' : '3'}
+                                                    fill={p.data.source === 'estimated' && !isSel ? '#ffffff' : strokeColor}
+                                                    stroke={strokeColor}
+                                                    strokeWidth="2"
+                                                />
+                                            </g>
+                                        );
+                                    })}
+                                </svg>
+                                <div className="flex justify-between px-1 mt-1">
+                                    {visibleAssetData.map((d, i) => {
+                                        const isSel = i === activeAssetIdx;
+                                        const showLabel = assetRange === 6 || i === 0 || i === visibleAssetData.length - 1 || i % 2 === 1 || isSel;
+                                        return (
+                                            <button
+                                                key={d.month}
+                                                type="button"
+                                                onClick={() => setSelectedAssetIdx(i)}
+                                                className={`text-[10px] font-bold flex-1 text-center py-0.5 rounded transition-colors ${isSel ? 'text-stone-800 bg-stone-100' : 'text-stone-400'}`}
+                                            >
+                                                {showLabel ? d.label : '·'}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        );
+                    })()}
+
+                    <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-xs font-bold text-stone-500 tabular-nums">
+                        <span>
+                            近 {assetRange} 個月成長：
+                            <b className={rangeAssetDelta >= 0 ? 'text-emerald-600' : 'text-rose-500'}>
+                                {isPrivacyMode ? '$****' : `${rangeAssetDelta >= 0 ? '+' : '-'}$${fmt(Math.abs(rangeAssetDelta))}`}
+                                {rangeAssetDeltaPct !== null ? ` (${rangeAssetDeltaPct >= 0 ? '+' : ''}${rangeAssetDeltaPct.toFixed(1)}%)` : ''}
+                            </b>
+                        </span>
+                        <span className="text-[10px] text-stone-400">實心點=已存快照</span>
+                    </div>
+                </div>
+            )}
 
             {/* 近 6 個月趨勢（支援「每月淨存」與「收支對比」雙視角 + 手機點擊看數字） */}
             <div className="bg-white rounded-xl p-5 shadow-sm border border-stone-100">
