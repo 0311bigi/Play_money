@@ -20,6 +20,53 @@ export const getDayOfWeek = (dateStr) => { const days = ['週日', '週一', '�
 // 安全的數字格式化 (加入千分位逗號)
 export const safeNum = (val) => { if (val === null || val === undefined) return "0"; const num = parseFloat(val); if (isNaN(num)) return "0"; return num.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 }); };
 
+// 安全計算輸入框內的四則運算式（例如 "120+80*2" -> "280"）
+export const evaluateAmountExpression = (raw) => {
+    const str = String(raw ?? '').trim();
+    if (!str) return '';
+    const cleanStr = str.replace(/[+\-*/.]+$/, '');
+    if (!cleanStr || !/[+\-*/]/.test(cleanStr)) return str;
+    if (!/^[0-9+\-*/.\s]+$/.test(cleanStr)) return str;
+    try {
+        const result = new Function(`return (${cleanStr})`)();
+        if (Number.isFinite(result)) {
+            return parseFloat(result.toFixed(2)).toString();
+        }
+    } catch {
+        return str;
+    }
+    return str;
+};
+
+// 解析分期備註，回傳 { baseNote, index, total } 或 null
+export const parseInstallmentNote = (note) => {
+    const match = String(note || '').match(/^(.*?)\s*\((\d+)\/(\d+)期\)\s*$/);
+    if (!match) return null;
+    return {
+        baseNote: match[1].trim(),
+        index: parseInt(match[2], 10),
+        total: parseInt(match[3], 10)
+    };
+};
+
+// 尋找同一組分期的所有交易（支援新版的 installmentGroupId，亦向下相容舊版備註比對）
+export const findRelatedInstallmentTxs = (targetTx, allTransactions = []) => {
+    if (!targetTx) return [];
+    let group;
+    if (targetTx.installmentGroupId) {
+        group = allTransactions.filter(t => t.installmentGroupId === targetTx.installmentGroupId);
+    } else {
+        const parsed = parseInstallmentNote(targetTx.note);
+        if (!parsed) return [targetTx];
+        group = allTransactions.filter(t => {
+            if (t.type !== targetTx.type || t.accountId !== targetTx.accountId || t.category !== targetTx.category) return false;
+            const p = parseInstallmentNote(t.note);
+            return p && p.baseNote === parsed.baseNote && p.total === parsed.total;
+        });
+    }
+    return group.sort(compareTransactionsAsc);
+};
+
 // 隱私模式金額遮罩
 export const maskAmt = (val, isPrivacyMode) => (isPrivacyMode ? '****' : safeNum(val));
 

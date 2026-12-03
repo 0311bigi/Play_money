@@ -13,7 +13,7 @@ export const getBaseAmt = (tx, accs, rates) => {
 
 export const useLedgerStats = ({
     transactions, accounts, exchangeRates,
-    currentBook, currentLedgerMonth,
+    currentLedgerMonth,
     monthlyBudget, retirement,
     homeFilter, analysisMode, analysisType, categories,
     viewingAccount, accountDetailMonth,
@@ -58,7 +58,7 @@ export const useLedgerStats = ({
                     futureInstallmentsByAcc[t.accountId] += amt;
                 }
             }
-            if ((t.bookId||'main') === currentBook.id && txDate.startsWith(currentLedgerMonth)) {
+            if (txDate.startsWith(currentLedgerMonth)) {
                 const baseAmt = getBaseAmt(t, accounts, exchangeRates); 
                 if (t.type==='income') inc += baseAmt;
                 if (t.type==='expense') {
@@ -99,55 +99,132 @@ export const useLedgerStats = ({
             totalFutureInstallmentsTwd,
             creditSummaries
         };
-    }, [accounts, transactions, currentLedgerMonth, currentBook, exchangeRates]);
+    }, [accounts, transactions, currentLedgerMonth, exchangeRates]);
+
+    // 2. 近六個月趨勢（供分析頁與 FIRE 達標推估共用）
+    const trendData = useMemo(() => {
+        const today = new Date();
+        const last6Months = [];
+        for (let i = 5; i >= 0; i--) {
+            const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
+            const mStr = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+            last6Months.push({ month: mStr, income: 0, expense: 0, label: `${d.getMonth()+1}月` });
+        }
+        transactions.forEach(t => {
+            const m = String(t.date || '').substring(0, 7);
+            const match = last6Months.find(d => d.month === m);
+            if (match) {
+                const baseAmt = getBaseAmt(t, accounts, exchangeRates); 
+                if (t.type === 'income') match.income += baseAmt;
+                else if (t.type === 'expense') match.expense += baseAmt;
+            }
+        });
+        return last6Months;
+    }, [transactions, accounts, exchangeRates]);
     
-    // 2. 退休進度計算
+    // 3. 退休進度計算
     const retireProgress = useMemo(() => {
         const r = retirement || {};
-        const age = r.currentAge || 30;
-        const rAge = r.retireAge || 60;
-        const expense = r.monthlyExpense || 30000;
-        const infl = r.inflation || 2;
+        const age = parseFloat(r.currentAge) || 30;
+        const rAge = parseFloat(r.retireAge) || 60;
+        const expense = parseFloat(r.monthlyExpense) || 30000;
+        const infl = parseFloat(r.inflation) || 2;
         const years = Math.max(0, rAge - age);
         const target = expense * Math.pow(1 + (infl/100), years) * 12 * 25;
         const pct = target > 0 ? Math.min(100, (stats.totalAsset / target) * 100) : 0;
         return { target, pct, years };
     }, [retirement, stats.totalAsset]);
     
-    // 3. 退休洞察小語
+    // 4. 退休洞察（依近 6 個月平均淨存推估 FIRE 達標年限，與 AI 管家的短期現金流警示區隔）
     const retirementInsight = useMemo(() => {
-        const savings = stats.inc - stats.exp;
-        const target = (retirement && retirement.monthlyExpense) ? parseFloat(retirement.monthlyExpense) : 0;
-        if (savings < 0) return { icon: 'alert-triangle', text: `⚠️ 本月透支，資產縮水中！`, color: 'text-rose-400', bg: 'bg-rose-500/20' };
-        if (savings < target) return { icon: 'target', text: `🎯 離月存額目標還有差距，加油！`, color: 'text-amber-400', bg: 'bg-amber-500/20' };
-        return { icon: 'party-popper', text: `🚀 太棒了！儲蓄力超標！`, color: 'text-emerald-400', bg: 'bg-emerald-500/20' };
-    }, [stats, retirement, currentLedgerMonth]);
+        const remainingTarget = Math.max(0, retireProgress.target - stats.totalAsset);
+        if (retireProgress.target > 0 && remainingTarget <= 0) {
+            return {
+                status: 'achieved',
+                icon: 'party-popper',
+                color: 'text-emerald-300',
+                bg: 'bg-emerald-500/20',
+                avgMonthlySavings: 0,
+                estYears: 0,
+                targetYears: retireProgress.years
+            };
+        }
+
+        const activeMonths = trendData.filter(d => d.income > 0 || d.expense > 0);
+        if (activeMonths.length === 0) {
+            return {
+                status: 'no_data',
+                icon: 'sparkles',
+                color: 'text-stone-300',
+                bg: 'bg-white/10',
+                avgMonthlySavings: 0,
+                estYears: null,
+                targetYears: retireProgress.years
+            };
+        }
+
+        const avgMonthlySavings = activeMonths.reduce((s, d) => s + (d.income - d.expense), 0) / activeMonths.length;
+        if (avgMonthlySavings <= 0) {
+            return {
+                status: 'negative',
+                icon: 'alert-triangle',
+                color: 'text-rose-300',
+                bg: 'bg-rose-500/20',
+                avgMonthlySavings,
+                estYears: null,
+                targetYears: retireProgress.years
+            };
+        }
+
+        const estYears = parseFloat((remainingTarget / (avgMonthlySavings * 12)).toFixed(1));
+        const isAhead = retireProgress.years > 0 && estYears <= retireProgress.years;
+        return {
+            status: isAhead ? 'ahead' : 'behind',
+            icon: isAhead ? 'party-popper' : 'target',
+            color: isAhead ? 'text-emerald-300' : 'text-amber-300',
+            bg: isAhead ? 'bg-emerald-500/20' : 'bg-amber-500/20',
+            avgMonthlySavings,
+            estYears,
+            targetYears: retireProgress.years
+        };
+    }, [retireProgress, stats.totalAsset, trendData]);
     
-    // 4. 首頁預算狀態
+    // 5. 首頁月預算進度（統一作為首頁預算狀態來源）
     const homeInsight = useMemo(() => {
-        const saving = stats.inc - stats.exp;
-        if (saving < 0) return { type:'danger', icon:'alert-triangle', text:`透支 $${Math.abs(saving).toLocaleString()}` };
-        if (stats.exp > monthlyBudget) return { type:'danger', icon:'alert-triangle', text:`超出預算 $${(stats.exp - monthlyBudget).toLocaleString()}` };
-        return { type:'success', icon:'thumbs-up', text:`預算剩餘 $${(monthlyBudget - stats.exp).toLocaleString()}` };
-    }, [stats, monthlyBudget]);
+        const budget = parseFloat(monthlyBudget) || 0;
+        const spent = stats.exp || 0;
+        const remaining = budget - spent;
+        const pct = budget > 0 ? (spent / budget) * 100 : 0;
+        const isOver = budget > 0 && remaining < 0;
+        const isNear = budget > 0 && !isOver && pct >= 80;
+        return {
+            budget,
+            spent,
+            remaining,
+            pct,
+            isOver,
+            isNear,
+            type: isOver ? 'danger' : (isNear ? 'warning' : 'success'),
+            icon: isOver ? 'alert-triangle' : (isNear ? 'alert-circle' : 'thumbs-up')
+        };
+    }, [stats.exp, monthlyBudget]);
     
-    // 5. 報表分析資料（含本期儲蓄、投資淨投入、較上期變化與資產成長摘要）
+    // 6. 報表分析資料（含本期儲蓄、投資淨投入、較上期變化與資產成長摘要）
     const analysisData = useMemo(() => {
-        const bookTxs = transactions.filter(tx => (tx.bookId || 'main') === currentBook.id);
         const [curY, curM] = currentLedgerMonth.split('-').map(Number);
 
         let filteredTx = [];
         let prevFilteredTx = [];
         if (analysisMode === 'month') { 
-            filteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 7) === currentLedgerMonth);
+            filteredTx = transactions.filter(t => String(t.date || '').substring(0, 7) === currentLedgerMonth);
             const prevDate = new Date(curY, curM - 2, 1);
             const prevMonthStr = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
-            prevFilteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 7) === prevMonthStr);
+            prevFilteredTx = transactions.filter(t => String(t.date || '').substring(0, 7) === prevMonthStr);
         } else if (analysisMode === 'year') { 
             const year = String(curY);
             const prevYear = String(curY - 1);
-            filteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 4) === year);
-            prevFilteredTx = bookTxs.filter(t => String(t.date || '').substring(0, 4) === prevYear);
+            filteredTx = transactions.filter(t => String(t.date || '').substring(0, 4) === year);
+            prevFilteredTx = transactions.filter(t => String(t.date || '').substring(0, 4) === prevYear);
         }
 
         let periodIncome = 0;
@@ -230,11 +307,11 @@ export const useLedgerStats = ({
                 investUnrealized
             }
         };
-    }, [transactions, analysisMode, currentLedgerMonth, currentBook, analysisType, categories, accounts, exchangeRates, stats]);
+    }, [transactions, analysisMode, currentLedgerMonth, analysisType, categories, accounts, exchangeRates, stats]);
 
-    // 6. 首頁分群交易列表
+    // 7. 首頁分群交易列表
     const groupedTransactions = useMemo(() => {
-        const targetTxs = transactions.filter(t => (t.bookId||'main')===currentBook.id && String(t.date || '').startsWith(currentLedgerMonth));
+        const targetTxs = transactions.filter(t => String(t.date || '').startsWith(currentLedgerMonth));
         const filteredTxs = targetTxs.filter(tx => {
             if (homeFilter === 'all') return true;
             const fromAcc = accounts.find(a => a.id === tx.accountId);
@@ -259,29 +336,7 @@ export const useLedgerStats = ({
             groups[tx.date].push(tx);
         });
         return Object.entries(groups).sort((a, b) => b[0].localeCompare(a[0]));
-    }, [transactions, currentBook, currentLedgerMonth, homeFilter, accounts]);
-    
-    // 7. 近六個月趨勢
-    const trendData = useMemo(() => {
-        const today = new Date();
-        const last6Months = [];
-        for (let i = 5; i >= 0; i--) {
-            const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
-            const mStr = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
-            last6Months.push({ month: mStr, income: 0, expense: 0, label: `${d.getMonth()+1}月` });
-        }
-        transactions.forEach(t => {
-            if ((t.bookId||'main') !== currentBook.id) return;
-            const m = String(t.date || '').substring(0, 7);
-            const match = last6Months.find(d => d.month === m);
-            if (match) {
-                const baseAmt = getBaseAmt(t, accounts, exchangeRates); 
-                if (t.type === 'income') match.income += baseAmt;
-                else if (t.type === 'expense') match.expense += baseAmt;
-            }
-        });
-        return last6Months;
-    }, [transactions, currentBook, accounts, exchangeRates]);
+    }, [transactions, currentLedgerMonth, homeFilter, accounts]);
     
     // 8. 帳戶明細與對帳資料（嚴格一致排序 + 截至今日餘額 + 信用卡帳單拆分）
     const accountDetailData = useMemo(() => {
@@ -376,7 +431,6 @@ export const useLedgerStats = ({
         // 先算每個月的帳面收支淨儲蓄（用於歸因：資產成長 = 本月淨存 + 投資漲跌/其他）
         const monthlySavingsMap = {};
         transactions.forEach(t => {
-            if ((t.bookId || 'main') !== currentBook.id) return;
             const m = String(t.date || '').substring(0, 7);
             if (!monthlySavingsMap[m]) monthlySavingsMap[m] = 0;
             const baseAmt = getBaseAmt(t, accounts, exchangeRates);
@@ -460,7 +514,7 @@ export const useLedgerStats = ({
                 investOrOtherDelta
             };
         });
-    }, [accounts, transactions, exchangeRates, currentBook.id, assetSnapshots, stats.totalAsset, stats.investMarketValueTwd]);
+    }, [accounts, transactions, exchangeRates, assetSnapshots, stats.totalAsset, stats.investMarketValueTwd]);
 
     return {
         stats, retireProgress, retirementInsight, homeInsight,

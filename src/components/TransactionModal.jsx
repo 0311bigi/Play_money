@@ -1,17 +1,19 @@
 import React from 'react';
 import { Icon } from './Icon';
-import { safeNum, normalizeHoldings, decomposeSettlementLegs } from '../utils';
+import { safeNum, normalizeHoldings, decomposeSettlementLegs, evaluateAmountExpression } from '../utils';
 
 export const TransactionModal = ({
     txForm, setTxForm, editingTx,
     categories, accounts, exchangeRates, stats,
     isOffset, setIsOffset, offsetTargetId, setOffsetTargetId,
     installment, setInstallment,
-    isAdvanceSplit, setIsAdvanceSplit, splitData, setSplitData,
+    isAdvanceSplit, setIsAdvanceSplit, splitData,
+    recentDebtors = [], onPickRecentDebtor,
     stockForm, setStockForm,
+    redeemSplit, setRedeemSplit,
     settlementLegs, setSettlementLegs,
     updateAdvanceRow, removeAdvanceRow, addAdvanceRow,
-    handleTxSave,
+    handleTxSave, onDuplicateTx,
     setModal, setEditingCategory, setEditingCategoryType
 }) => {
     const settlementSummary = txForm.type === 'settlement' ? decomposeSettlementLegs(settlementLegs) : null;
@@ -33,27 +35,32 @@ export const TransactionModal = ({
         if (settlementLegs.length <= 2) return;
         setSettlementLegs(prev => prev.filter((_, i) => i !== idx));
     };
-    const computeAutoPrincipal = (sourceAcc, targetAcc, holding, sellShares) => {
+    const computeAutoPrincipalInSource = (holding, sellShares) => {
         if (!holding || !sellShares || sellShares <= 0) return '';
         const qty = parseFloat(holding.qty) || 0;
         if (qty <= 0) return '';
         const basisTotal = holding.cost !== null ? holding.cost : (holding.price || 0);
         if (basisTotal <= 0) return '';
         const ratio = Math.min(1, sellShares / qty);
-        let principalInSource = basisTotal * ratio;
-        if (sourceAcc && targetAcc && sourceAcc.currency !== targetAcc.currency) {
-            const sourceRate = sourceAcc.currency !== 'TWD' ? (exchangeRates[sourceAcc.currency] || 1) : 1;
-            const targetRate = targetAcc.currency !== 'TWD' ? (exchangeRates[targetAcc.currency] || 1) : 1;
-            principalInSource = principalInSource * (sourceRate / targetRate);
-        }
-        return String(parseFloat(principalInSource.toFixed(2)));
+        return String(parseFloat((basisTotal * ratio).toFixed(2)));
     };
     return (
         <div className="fixed inset-0 z-[200] bg-black/50 flex items-end sm:items-center justify-center p-4">
             <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-2xl p-6 animate-in slide-in-from-bottom max-h-[90vh] overflow-y-auto">
                 <div className="flex justify-between items-center mb-4">
                     <h3 className="font-bold text-xl text-stone-800">{editingTx ? '編輯交易' : '記一筆'}</h3>
-                    <span className="text-[10px] text-stone-400 bg-stone-100 px-2 py-1 rounded-md font-bold tracking-wider">支援計算機功能</span>
+                    <div className="flex items-center gap-1.5">
+                        {editingTx && onDuplicateTx && editingTx.type !== 'repayment' && (
+                            <button
+                                type="button"
+                                onClick={() => onDuplicateTx(editingTx)}
+                                className="text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-100 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors"
+                            >
+                                <Icon name="copy" size={12}/> 再記一筆
+                            </button>
+                        )}
+                        <span className="text-[10px] text-stone-400 bg-stone-100 px-2 py-1 rounded-md font-bold tracking-wider">支援計算機功能</span>
+                    </div>
                 </div>
 
                 {editingTx?.stockTrade && (
@@ -93,13 +100,8 @@ export const TransactionModal = ({
                                 setTxForm({...txForm, amount: val});
                             }} 
                             onBlur={() => {
-                                try {
-                                    const cleanStr = String(txForm.amount || '').replace(/[+\-*/.]+$/, '');
-                                    if(/[+\-*/]/.test(cleanStr)){
-                                        const result = new Function('return ' + cleanStr)();
-                                        if(Number.isFinite(result)) setTxForm({...txForm, amount: parseFloat(result.toFixed(2)).toString()});
-                                    }
-                                } catch(e) {}
+                                const evaluated = evaluateAmountExpression(txForm.amount);
+                                if (evaluated !== txForm.amount) setTxForm({ ...txForm, amount: evaluated });
                             }}
                             autoFocus 
                         />
@@ -120,13 +122,8 @@ export const TransactionModal = ({
                             ))}
                             <button 
                                 onClick={() => {
-                                    try {
-                                        const cleanStr = String(txForm.amount || '').replace(/[+\-*/.]+$/, '');
-                                        if(/[+\-*/]/.test(cleanStr)){
-                                            const result = new Function('return ' + cleanStr)();
-                                            if(Number.isFinite(result)) setTxForm({...txForm, amount: parseFloat(result.toFixed(2)).toString()});
-                                        }
-                                    } catch(e) {}
+                                    const evaluated = evaluateAmountExpression(txForm.amount);
+                                    if (evaluated !== txForm.amount) setTxForm({ ...txForm, amount: evaluated });
                                 }}
                                 className="flex-[1.5] bg-emerald-100 hover:bg-emerald-200 text-emerald-600 py-1.5 rounded-lg font-black text-lg transition-colors active:scale-95"
                             >
@@ -141,6 +138,7 @@ export const TransactionModal = ({
                         onClick={()=>{
                             setTxForm({...txForm, type:'expense', category: categories['expense']?.[0]?.name || '', toAccountId: '', toAmount: ''});
                             setStockForm({ enabled: false, symbol: '', shares: '' });
+                            setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
                         }} 
                         className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='expense'?'bg-rose-100 text-rose-600':'bg-stone-100 text-stone-500'}`}
                     >
@@ -150,7 +148,9 @@ export const TransactionModal = ({
                         onClick={()=>{
                             setTxForm({...txForm, type:'income', category: categories['income']?.[0]?.name || '', toAccountId: '', toAmount: ''});
                             setInstallment({ enabled: false, periods: 3 });
+                            setIsAdvanceSplit(false);
                             setStockForm({ enabled: false, symbol: '', shares: '' });
+                            setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
                         }} 
                         className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='income'?'bg-emerald-100 text-emerald-600':'bg-stone-100 text-stone-500'}`}
                     >
@@ -160,7 +160,9 @@ export const TransactionModal = ({
                         onClick={()=>{
                             setTxForm({...txForm, type:'transfer', category: '轉帳'});
                             setInstallment({ enabled: false, periods: 3 });
+                            setIsAdvanceSplit(false);
                             setStockForm({ enabled: false, symbol: '', shares: '' });
+                            setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
                         }} 
                         className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='transfer'?'bg-slate-200 text-slate-700':'bg-stone-100 text-stone-500'}`}
                     >
@@ -174,6 +176,7 @@ export const TransactionModal = ({
                                 setIsOffset(false);
                                 setIsAdvanceSplit(false);
                                 setStockForm({ enabled: false, symbol: '', shares: '' });
+                                setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
                             }} 
                             className={`p-2.5 rounded-lg font-bold text-sm transition-colors ${txForm.type==='settlement'?'bg-amber-100 text-amber-700':'bg-stone-100 text-stone-500'}`}
                         >
@@ -329,7 +332,15 @@ export const TransactionModal = ({
                         <div className="flex flex-col gap-2 bg-stone-50 p-4 rounded-xl border border-stone-100">
                             <div className="w-full">
                                 <label className="text-xs text-stone-500 font-bold ml-1 mb-1 block">從 轉出</label>
-                                <select className="w-full bg-white p-3 rounded-lg font-bold text-stone-800 border border-stone-200 shadow-sm outline-none focus:border-blue-400" value={txForm.accountId} onChange={e=>setTxForm({...txForm, accountId:e.target.value})}>
+                                <select
+                                    className="w-full bg-white p-3 rounded-lg font-bold text-stone-800 border border-stone-200 shadow-sm outline-none focus:border-blue-400"
+                                    value={txForm.accountId}
+                                    onChange={e => {
+                                        setTxForm({ ...txForm, accountId: e.target.value });
+                                        setStockForm({ enabled: false, symbol: '', shares: '' });
+                                        setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
+                                    }}
+                                >
                                     <option value="">選擇帳戶</option>
                                     {accounts.filter(a => !a.isArchived || a.id === txForm.accountId).map(a=><option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
                                 </select>
@@ -341,7 +352,15 @@ export const TransactionModal = ({
                             </div>
                             <div className="w-full">
                                 <label className="text-xs text-stone-500 font-bold ml-1 mb-1 block">轉入 至</label>
-                                <select className="w-full bg-white p-3 rounded-lg font-bold text-stone-800 border border-stone-200 shadow-sm outline-none focus:border-blue-400" value={txForm.toAccountId} onChange={e=>setTxForm({...txForm, toAccountId:e.target.value})}>
+                                <select
+                                    className="w-full bg-white p-3 rounded-lg font-bold text-stone-800 border border-stone-200 shadow-sm outline-none focus:border-blue-400"
+                                    value={txForm.toAccountId}
+                                    onChange={e => {
+                                        setTxForm({ ...txForm, toAccountId: e.target.value });
+                                        setStockForm({ enabled: false, symbol: '', shares: '' });
+                                        setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
+                                    }}
+                                >
                                     <option value="">選擇帳戶</option>
                                     {accounts.filter(a => !a.isArchived || a.id === txForm.toAccountId).map(a=><option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
                                 </select>
@@ -360,6 +379,13 @@ export const TransactionModal = ({
                                 const sharesNum = parseFloat(stockForm.shares) || 0;
                                 const avgTradePrice = (sharesNum > 0 && investTradeAmt > 0) ? (investTradeAmt / sharesNum) : 0;
                                 const selectedSellHolding = isSellInvest ? investHoldings.find(h => h.symbol === stockForm.symbol) : null;
+                                const sellProfitInSource = (parseFloat(txForm.amount) || 0) - (parseFloat(redeemSplit?.principalAmount) || 0);
+                                const activeProfitCat = (categories.income || []).some(c => c.name === redeemSplit?.profitCategory)
+                                    ? redeemSplit.profitCategory
+                                    : ((categories.income || []).find(c => c.name === '投資')?.name || categories.income?.[0]?.name || '');
+                                const activeLossCat = (categories.expense || []).some(c => c.name === redeemSplit?.lossCategory)
+                                    ? redeemSplit.lossCategory
+                                    : ((categories.expense || []).find(c => c.name === '投資')?.name || categories.expense?.[0]?.name || '');
 
                                 return (
                                     <React.Fragment>
@@ -377,7 +403,7 @@ export const TransactionModal = ({
                                         })()}
 
                                         {(isBuyInvest || isSellInvest) && (
-                                            <div className="w-full pt-3 mt-1 border-t border-dashed border-indigo-200">
+                                            <div className="w-full pt-3 mt-1 border-t border-dashed border-indigo-200 space-y-2.5">
                                                 <label className="flex items-center justify-between cursor-pointer py-1">
                                                     <span className="text-xs font-bold text-indigo-700 flex items-center gap-1.5">
                                                         <Icon name="trending-up" size={14}/>
@@ -391,7 +417,7 @@ export const TransactionModal = ({
                                                 </label>
 
                                                 {stockForm.enabled && (
-                                                    <div className="mt-2 p-3 bg-white rounded-xl border border-indigo-100 space-y-2.5 animate-in fade-in">
+                                                    <div className="p-3 bg-white rounded-xl border border-indigo-100 space-y-2.5 animate-in fade-in">
                                                         {isBuyInvest ? (
                                                             <React.Fragment>
                                                                 {investHoldings.length > 0 && (
@@ -439,14 +465,25 @@ export const TransactionModal = ({
                                                                         <select
                                                                             className="w-full p-2.5 bg-stone-50 border border-stone-200 rounded-lg text-sm font-bold text-stone-700"
                                                                             value={stockForm.symbol || ''}
-                                                                            onChange={e => setStockForm({ ...stockForm, symbol: e.target.value })}
+                                                                            onChange={e => {
+                                                                                const sym = e.target.value;
+                                                                                const h = investHoldings.find(item => item.symbol === sym);
+                                                                                setStockForm({ ...stockForm, symbol: sym });
+                                                                                if (h && sharesNum > 0 && redeemSplit?.enabled) {
+                                                                                    const autoP = computeAutoPrincipalInSource(h, sharesNum);
+                                                                                    if (autoP !== '') setRedeemSplit(prev => ({ ...prev, principalAmount: autoP }));
+                                                                                }
+                                                                            }}
                                                                         >
                                                                             <option value="">選擇賣出標的...</option>
-                                                                            {investHoldings.map(h => (
-                                                                                <option key={h.symbol} value={h.symbol}>
-                                                                                    {h.symbol}（持有 {safeNum(h.qty)} 股）
-                                                                                </option>
-                                                                            ))}
+                                                                            {investHoldings.map(h => {
+                                                                                const avg = h.qty > 0 && h.cost !== null ? (h.cost / h.qty) : (h.unitPrice || 0);
+                                                                                return (
+                                                                                    <option key={h.symbol} value={h.symbol}>
+                                                                                        {h.symbol}（持有 {safeNum(h.qty)} 股{avg > 0 ? `｜均價 $${safeNum(avg)}` : ''}）
+                                                                                    </option>
+                                                                                );
+                                                                            })}
                                                                         </select>
                                                                         <div className="flex gap-2 items-center">
                                                                             <input
@@ -455,12 +492,27 @@ export const TransactionModal = ({
                                                                                 placeholder="賣出股數"
                                                                                 className="flex-1 p-2.5 bg-stone-50 border border-stone-200 rounded-lg text-sm font-bold tabular-nums"
                                                                                 value={stockForm.shares || ''}
-                                                                                onChange={e => setStockForm({ ...stockForm, shares: e.target.value })}
+                                                                                onChange={e => {
+                                                                                    const val = e.target.value;
+                                                                                    setStockForm({ ...stockForm, shares: val });
+                                                                                    const num = parseFloat(val);
+                                                                                    if (selectedSellHolding && num > 0 && redeemSplit?.enabled) {
+                                                                                        const autoP = computeAutoPrincipalInSource(selectedSellHolding, num);
+                                                                                        if (autoP !== '') setRedeemSplit(prev => ({ ...prev, principalAmount: autoP }));
+                                                                                    }
+                                                                                }}
                                                                             />
                                                                             {selectedSellHolding && (
                                                                                 <button
                                                                                     type="button"
-                                                                                    onClick={() => setStockForm({ ...stockForm, shares: String(selectedSellHolding.qty) })}
+                                                                                    onClick={() => {
+                                                                                        const allStr = String(selectedSellHolding.qty);
+                                                                                        setStockForm({ ...stockForm, shares: allStr });
+                                                                                        if (redeemSplit?.enabled) {
+                                                                                            const autoP = computeAutoPrincipalInSource(selectedSellHolding, selectedSellHolding.qty);
+                                                                                            if (autoP !== '') setRedeemSplit(prev => ({ ...prev, principalAmount: autoP }));
+                                                                                        }
+                                                                                    }}
                                                                                     className="px-3 py-2.5 bg-indigo-50 text-indigo-600 rounded-lg text-xs font-bold hover:bg-indigo-100 shrink-0"
                                                                                 >
                                                                                     全部賣出
@@ -475,10 +527,90 @@ export const TransactionModal = ({
                                                                         )}
                                                                     </React.Fragment>
                                                                 )}
-                                                                <p className="text-[10px] text-stone-400">
-                                                                    💡 若需同時拆算獲利／虧損，建議改切到「收入 → 投資贖回」
-                                                                </p>
                                                             </React.Fragment>
+                                                        )}
+                                                    </div>
+                                                )}
+
+                                                {isSellInvest && (
+                                                    <div className="pt-2 border-t border-dashed border-emerald-200">
+                                                        <label className="flex items-center justify-between cursor-pointer py-1">
+                                                            <span className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                                                                <Icon name="pie-chart" size={14}/>
+                                                                拆算本金與已實現損益（投資贖回）
+                                                            </span>
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={!!redeemSplit?.enabled}
+                                                                onChange={e => {
+                                                                    const checked = e.target.checked;
+                                                                    let nextPrincipal = redeemSplit?.principalAmount || '';
+                                                                    if (checked && !nextPrincipal && stockForm.enabled && selectedSellHolding && sharesNum > 0) {
+                                                                        nextPrincipal = computeAutoPrincipalInSource(selectedSellHolding, sharesNum);
+                                                                    }
+                                                                    setRedeemSplit({ ...redeemSplit, enabled: checked, principalAmount: nextPrincipal });
+                                                                }}
+                                                            />
+                                                        </label>
+
+                                                        {redeemSplit?.enabled && (
+                                                            <div className="mt-2 p-3 bg-white rounded-xl border border-emerald-100 space-y-2.5 animate-in fade-in">
+                                                                <div>
+                                                                    <div className="flex items-center justify-between mb-1">
+                                                                        <label className="text-xs font-bold text-stone-500">其中多少是本金 ({sourceAcc.currency})？</label>
+                                                                        {stockForm.enabled && selectedSellHolding && sharesNum > 0 && (
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => {
+                                                                                    const autoP = computeAutoPrincipalInSource(selectedSellHolding, sharesNum);
+                                                                                    if (autoP !== '') setRedeemSplit(prev => ({ ...prev, principalAmount: autoP }));
+                                                                                }}
+                                                                                className="text-[10px] font-bold text-emerald-600 hover:underline"
+                                                                            >
+                                                                                依持股均價帶入
+                                                                            </button>
+                                                                        )}
+                                                                    </div>
+                                                                    <input
+                                                                        type="number"
+                                                                        step="any"
+                                                                        placeholder="輸入原始成本本金"
+                                                                        className="w-full p-2.5 bg-stone-50 rounded-lg border border-stone-200 text-sm font-bold text-stone-700 tabular-nums outline-none focus:border-emerald-400"
+                                                                        value={redeemSplit.principalAmount || ''}
+                                                                        onChange={e => setRedeemSplit({ ...redeemSplit, principalAmount: e.target.value })}
+                                                                    />
+                                                                </div>
+
+                                                                {sellProfitInSource !== 0 && (
+                                                                    <div>
+                                                                        <label className="text-[11px] font-bold text-stone-400 mb-1 block">
+                                                                            {sellProfitInSource > 0 ? '獲利歸類（收入類別）' : '虧損歸類（支出類別）'}
+                                                                        </label>
+                                                                        <select
+                                                                            className="w-full p-2 bg-stone-50 rounded-lg border border-stone-200 text-xs font-bold text-stone-700"
+                                                                            value={sellProfitInSource > 0 ? activeProfitCat : activeLossCat}
+                                                                            onChange={e => setRedeemSplit(prev => (
+                                                                                sellProfitInSource > 0
+                                                                                    ? { ...prev, profitCategory: e.target.value }
+                                                                                    : { ...prev, lossCategory: e.target.value }
+                                                                            ))}
+                                                                        >
+                                                                            {(sellProfitInSource > 0 ? (categories.income || []) : (categories.expense || [])).map(c => (
+                                                                                <option key={c.name} value={c.name}>{c.name}</option>
+                                                                            ))}
+                                                                        </select>
+                                                                    </div>
+                                                                )}
+
+                                                                <div className="pt-1.5 border-t border-stone-100 flex items-center justify-between text-xs font-bold tabular-nums">
+                                                                    <span className="text-stone-400">
+                                                                        自動拆分{sellProfitInSource >= 0 ? '獲利' : '虧損'}
+                                                                    </span>
+                                                                    <span className={sellProfitInSource >= 0 ? 'text-emerald-600' : 'text-rose-500'}>
+                                                                        {sourceAcc.currency} {sellProfitInSource >= 0 ? '+' : '-'}${safeNum(Math.abs(sellProfitInSource))}
+                                                                    </span>
+                                                                </div>
+                                                            </div>
                                                         )}
                                                     </div>
                                                 )}
@@ -700,11 +832,31 @@ export const TransactionModal = ({
                                     </label>
                                     
                                     {isAdvanceSplit && (
-                                        <div className="p-2 bg-stone-50 rounded space-y-2">
+                                        <div className="p-2.5 bg-stone-50 rounded-xl border border-stone-200/80 space-y-2">
+                                            {recentDebtors.length > 0 && onPickRecentDebtor && (
+                                                <div className="space-y-1">
+                                                    <span className="text-[10px] font-bold text-stone-400 block">近期常用對象（點選帶入）</span>
+                                                    <div className="flex flex-wrap gap-1.5">
+                                                        {recentDebtors.map(name => {
+                                                            const isPicked = splitData.advances.some(a => String(a.debtor || '').trim() === name);
+                                                            return (
+                                                                <button
+                                                                    key={name}
+                                                                    type="button"
+                                                                    onClick={() => onPickRecentDebtor(name)}
+                                                                    className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-colors ${isPicked ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-stone-600 border-stone-200 hover:border-indigo-300 hover:text-indigo-600'}`}
+                                                                >
+                                                                    {name}
+                                                                </button>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                </div>
+                                            )}
                                             {splitData.advances.map((adv, idx) => (
                                                 <div key={idx} className="flex gap-2">
-                                                    <input placeholder="對象" className="border p-2 rounded w-1/2 text-sm" value={adv.debtor} onChange={e=>updateAdvanceRow(idx, 'debtor', e.target.value)} />
-                                                    <input type="number" placeholder="金額" className="border p-2 rounded w-1/3 text-sm tabular-nums" value={adv.amount} onChange={e=>updateAdvanceRow(idx, 'amount', e.target.value)} />
+                                                    <input placeholder="對象" className="bg-white border border-stone-200 p-2 rounded-lg w-1/2 text-sm" value={adv.debtor} onChange={e=>updateAdvanceRow(idx, 'debtor', e.target.value)} />
+                                                    <input type="number" placeholder="金額" className="bg-white border border-stone-200 p-2 rounded-lg w-1/3 text-sm tabular-nums" value={adv.amount} onChange={e=>updateAdvanceRow(idx, 'amount', e.target.value)} />
                                                     {splitData.advances.length > 1 && <button onClick={()=>removeAdvanceRow(idx)} className="text-red-500"><Icon name="x" size={16}/></button>}
                                                 </div>
                                             ))}
@@ -719,130 +871,6 @@ export const TransactionModal = ({
                         </div>
                     )}
                     
-                    {txForm.type === 'income' && (
-                        <div className="space-y-2 pt-2 border-t border-stone-100">
-                            <label className="flex items-center justify-between p-2 cursor-pointer">
-                                <span className="text-sm font-bold text-stone-500 flex items-center gap-1">
-                                    <Icon name="pie-chart" size={16} /> 投資贖回 (本金/獲利自動拆分)
-                                </span>
-                                <input type="checkbox" checked={isAdvanceSplit} onChange={e => setIsAdvanceSplit(e.target.checked)} />
-                            </label>
-                            
-                            {isAdvanceSplit && (() => {
-                                const sourceInvestAcc = accounts.find(a => a.id === splitData.sourceAccountId);
-                                const targetReceiveAcc = accounts.find(a => a.id === txForm.accountId);
-                                const sourceHoldings = sourceInvestAcc ? normalizeHoldings(sourceInvestAcc.holdings || []) : [];
-                                const selectedHolding = sourceHoldings.find(h => h.symbol === stockForm.symbol);
-                                const sellSharesNum = parseFloat(stockForm.shares) || 0;
-                                const profit = (parseFloat(txForm.amount) || 0) - (parseFloat(splitData.principalAmount) || 0);
-
-                                return (
-                                    <div className="p-4 bg-stone-50 rounded-xl space-y-3 border border-stone-200 animate-in fade-in slide-in-from-top-2">
-                                        <div>
-                                            <label className="text-xs font-bold text-stone-500 mb-1 block">本金從哪個投資帳戶轉出？</label>
-                                            <select
-                                                className="w-full p-3 bg-white rounded-lg border border-stone-200 text-sm font-bold text-stone-700 outline-none focus:border-emerald-400"
-                                                value={splitData.sourceAccountId || ''}
-                                                onChange={e => {
-                                                    setSplitData({ ...splitData, sourceAccountId: e.target.value });
-                                                    setStockForm({ enabled: false, symbol: '', shares: '' });
-                                                }}
-                                            >
-                                                <option value="">選擇投資帳戶...</option>
-                                                {accounts.filter(a => a.type === 'invest' && !a.isArchived).map(a => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}
-                                            </select>
-                                        </div>
-
-                                        {!editingTx && sourceInvestAcc && sourceHoldings.length > 0 && (
-                                            <div className="p-3 bg-white rounded-xl border border-emerald-100 space-y-2.5">
-                                                <div className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
-                                                    <Icon name="trending-down" size={14}/>
-                                                    連動賣出持股（自動估算本金並扣股數）
-                                                </div>
-                                                <select
-                                                    className="w-full p-2.5 bg-stone-50 rounded-lg border border-stone-200 text-sm font-bold text-stone-700"
-                                                    value={stockForm.symbol || ''}
-                                                    onChange={e => {
-                                                        const sym = e.target.value;
-                                                        const h = sourceHoldings.find(item => item.symbol === sym);
-                                                        const nextEnabled = !!sym;
-                                                        const nextShares = sym ? stockForm.shares : '';
-                                                        setStockForm({ enabled: nextEnabled, symbol: sym, shares: nextShares });
-                                                        if (h && parseFloat(nextShares) > 0) {
-                                                            const autoP = computeAutoPrincipal(sourceInvestAcc, targetReceiveAcc, h, parseFloat(nextShares));
-                                                            if (autoP !== '') setSplitData(prev => ({ ...prev, principalAmount: autoP }));
-                                                        }
-                                                    }}
-                                                >
-                                                    <option value="">不連動股數（手動填本金）</option>
-                                                    {sourceHoldings.map(h => {
-                                                        const avg = h.qty > 0 && h.cost !== null ? (h.cost / h.qty) : (h.unitPrice || 0);
-                                                        return (
-                                                            <option key={h.symbol} value={h.symbol}>
-                                                                {h.symbol}（持有 {safeNum(h.qty)} 股{avg > 0 ? `｜均價 $${safeNum(avg)}` : ''}）
-                                                            </option>
-                                                        );
-                                                    })}
-                                                </select>
-
-                                                {selectedHolding && (
-                                                    <React.Fragment>
-                                                        <div className="flex gap-2 items-center">
-                                                            <input
-                                                                type="number"
-                                                                step="any"
-                                                                placeholder="輸入賣出股數"
-                                                                className="flex-1 p-2.5 bg-stone-50 rounded-lg border border-stone-200 text-sm font-bold tabular-nums"
-                                                                value={stockForm.shares || ''}
-                                                                onChange={e => {
-                                                                    const val = e.target.value;
-                                                                    setStockForm({ enabled: true, symbol: selectedHolding.symbol, shares: val });
-                                                                    const num = parseFloat(val);
-                                                                    if (num > 0) {
-                                                                        const autoP = computeAutoPrincipal(sourceInvestAcc, targetReceiveAcc, selectedHolding, num);
-                                                                        if (autoP !== '') setSplitData(prev => ({ ...prev, principalAmount: autoP }));
-                                                                    }
-                                                                }}
-                                                            />
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => {
-                                                                    const allStr = String(selectedHolding.qty);
-                                                                    setStockForm({ enabled: true, symbol: selectedHolding.symbol, shares: allStr });
-                                                                    const autoP = computeAutoPrincipal(sourceInvestAcc, targetReceiveAcc, selectedHolding, selectedHolding.qty);
-                                                                    if (autoP !== '') setSplitData(prev => ({ ...prev, principalAmount: autoP }));
-                                                                }}
-                                                                className="px-3 py-2.5 bg-emerald-50 text-emerald-600 rounded-lg text-xs font-bold hover:bg-emerald-100 shrink-0"
-                                                            >
-                                                                全部賣出
-                                                            </button>
-                                                        </div>
-                                                        {sellSharesNum > 0 && (
-                                                            <div className="text-[11px] text-stone-500 flex justify-between tabular-nums">
-                                                                <span>賣出後剩餘：{safeNum(Math.max(0, selectedHolding.qty - sellSharesNum))} 股</span>
-                                                                {selectedHolding.cost !== null && <span className="text-emerald-600 font-bold">已依均價帶入本金</span>}
-                                                            </div>
-                                                        )}
-                                                    </React.Fragment>
-                                                )}
-                                            </div>
-                                        )}
-
-                                        <div>
-                                            <label className="text-xs font-bold text-stone-500 mb-1 block">其中多少是本金？（可手動微調）</label>
-                                            <input type="number" step="any" placeholder="輸入本金金額" className="w-full p-3 bg-white rounded-lg border border-stone-200 text-sm font-bold text-stone-700 tabular-nums outline-none focus:border-emerald-400" value={splitData.principalAmount || ''} onChange={e => setSplitData({...splitData, principalAmount: e.target.value})} />
-                                        </div>
-                                        <div className="text-xs font-bold text-stone-500 text-right pt-1">
-                                            系統自動計算{profit >= 0 ? '獲利' : '虧損'}:{' '}
-                                            <span className={`${profit >= 0 ? 'text-emerald-500' : 'text-rose-500'} text-base tabular-nums`}>
-                                                {profit >= 0 ? '+' : '-'}${safeNum(Math.abs(profit))}
-                                            </span>
-                                        </div>
-                                    </div>
-                                );
-                            })()}
-                        </div>
-                    )}
                 </div>
                 
                 <div className="sticky bottom-0 bg-white pt-3 pb-1 -mx-6 px-6 mt-6 border-t border-stone-100 flex gap-2">

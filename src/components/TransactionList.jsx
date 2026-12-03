@@ -9,7 +9,7 @@ export const TransactionList = ({
     toggleReconcile,
     getCategoryIcon,
     handleReorder,
-    deleteData,
+    requestDeleteTx,
     isPrivacyMode
 }) => {
     const fmt = (val) => maskAmt(val, isPrivacyMode);
@@ -81,7 +81,7 @@ export const TransactionList = ({
                                                         </button>
                                                     </div>
                                                 )}
-                                                <button onClick={(e) => { e.stopPropagation(); e.preventDefault(); if(window.confirm('確定要刪除這筆交易嗎？\n(將直接影響餘額計算)')) deleteData('transactions', tx.id); }} className="p-1 text-stone-300 hover:text-red-500 hover:bg-red-50 rounded">
+                                                <button onClick={(e) => { e.stopPropagation(); e.preventDefault(); requestDeleteTx(tx); }} className="p-1 text-stone-300 hover:text-red-500 hover:bg-red-50 rounded">
                                                     <Icon name="trash-2" size={14}/>
                                                 </button>
                                             </div>

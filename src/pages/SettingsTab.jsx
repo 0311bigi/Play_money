@@ -18,6 +18,7 @@ export const SettingsTab = ({
     const safeBudget = monthlyBudget ? parseFloat(monthlyBudget) : 0;
     const safeRetireAge = (retirement && retirement.retireAge) ? retirement.retireAge : 60;
     const safeRetireExpense = (retirement && retirement.monthlyExpense) ? parseFloat(retirement.monthlyExpense) : 30000;
+    const safeInflation = (retirement && retirement.inflation !== undefined && retirement.inflation !== '') ? parseFloat(retirement.inflation) : 2;
     const fmt = (val) => maskAmt(val, isPrivacyMode);
 
     return (
@@ -30,7 +31,7 @@ export const SettingsTab = ({
             </button>
             
             <button onClick={()=>{setRetireForm(retirement || { currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2 }); setModal('retire')}} className="w-full bg-white p-4 rounded-xl shadow-sm border border-stone-100 text-left font-bold flex justify-between items-center text-stone-700">
-                <div>退休計畫 <span className="text-xs text-stone-400 font-normal block">{safeRetireAge}歲退休 / 月花費${fmt(safeRetireExpense)}</span></div>
+                <div>退休計畫 <span className="text-xs text-stone-400 font-normal block">{safeRetireAge}歲退休 / 月花費${fmt(safeRetireExpense)} / 通膨{safeInflation}%</span></div>
                 <Icon name="chevron-right" className="text-stone-300"/>
             </button>
             

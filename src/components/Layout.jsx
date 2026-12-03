@@ -1,4 +1,3 @@
-import React from 'react';
 import { Icon } from './Icon';
 
 export const NavBtn = ({icon, label, active, onClick}) => (
@@ -7,15 +6,15 @@ export const NavBtn = ({icon, label, active, onClick}) => (
     </button>
 );
 
-export const Header = ({ currentBook, setIsBookSelectOpen, user, handleGoogleLogin, title, isPrivacyMode, togglePrivacyMode }) => (
+export const Header = ({ user, handleGoogleLogin, title, isPrivacyMode, togglePrivacyMode }) => (
     <header className="sticky top-0 z-20 bg-white border-b border-stone-100 px-6 py-4 flex justify-between items-center shadow-sm">
-        <div className="flex items-center gap-3 cursor-pointer p-2 hover:bg-stone-50 rounded-xl" onClick={() => !title && setIsBookSelectOpen(true)}>
+        <div className="flex items-center gap-3 p-1">
             <div className="bg-rose-500 p-2.5 rounded-xl text-white shadow-md shadow-rose-200">
-                <Icon name={title ? 'landmark' : (currentBook.id==='main'?'book':'plane')} size={24}/>
+                <Icon name={title ? 'landmark' : 'book'} size={24}/>
             </div>
             <div>
-                <h1 className="font-bold text-lg text-stone-700 tracking-wide flex items-center gap-1.5">
-                    {title || currentBook.name} {!title && <Icon name="chevron-down" size={18} className="text-stone-400"/>}
+                <h1 className="font-bold text-lg text-stone-700 tracking-wide">
+                    {title || '日常帳本'}
                 </h1>
             </div>
         </div>

@@ -1,6 +1,5 @@
-import React from 'react';
+import { useState } from 'react';
 import { Icon } from './Icon';
-import { AVAILABLE_ICONS } from '../constants'; // 確保您有這個常數
 
 export const CategoryListModal = ({
     categories, editingCategoryType, setEditingCategoryType,
@@ -33,39 +32,100 @@ export const CategoryListModal = ({
 };
 
 export const CategoryEditModal = ({
-    editingCategory, handleEditMainCategoryName, handleEditMainCategoryIcon,
-    handleDeleteSubCategory, handleAddSubCategory, handleDeleteCategory,
+    editingCategory,
+    handleDeleteCategory,
     handleSaveCategoryChanges, setModal
 }) => {
+    const [draftName, setDraftName] = useState(editingCategory?.name || '');
+    const [draftSubs, setDraftSubs] = useState(() => Array.isArray(editingCategory?.subs) ? [...editingCategory.subs] : []);
+    const [newSubInput, setNewSubInput] = useState('');
+    const [saving, setSaving] = useState(false);
+
     if (!editingCategory) return null;
-    
+
+    const handleAddSub = () => {
+        const trimmed = newSubInput.trim();
+        if (!trimmed) return;
+        if (!draftSubs.includes(trimmed)) {
+            setDraftSubs(prev => [...prev, trimmed]);
+        }
+        setNewSubInput('');
+    };
+
+    const handleSave = async () => {
+        const trimmed = draftName.trim();
+        if (!trimmed) {
+            alert('類別名稱不能為空');
+            return;
+        }
+        setSaving(true);
+        try {
+            await handleSaveCategoryChanges(editingCategory.name, trimmed, draftSubs);
+        } finally {
+            setSaving(false);
+        }
+    };
+
     return (
         <div className="fixed inset-0 z-[210] bg-black/50 flex items-center justify-center p-4">
             <div className="bg-white w-full max-w-sm p-6 rounded-2xl">
-                <div className="flex items-center gap-2 mb-4">
-                    <Icon name={editingCategory.icon} size={24} className="text-rose-500"/>
-                    <input className="font-bold text-xl bg-transparent border-b border-stone-300 focus:border-rose-500 outline-none w-full py-1" value={editingCategory.name} onChange={(e) => handleEditMainCategoryName(e.target.value)}/>
+                <div className="flex items-center gap-2 mb-1">
+                    <Icon name={editingCategory.icon} size={24} className="text-rose-500 shrink-0"/>
+                    <input
+                        className="font-bold text-xl bg-transparent border-b border-stone-300 focus:border-rose-500 outline-none w-full py-1"
+                        value={draftName}
+                        onChange={(e) => setDraftName(e.target.value)}
+                    />
                 </div>
-                
-                {/* 🗑️ 這裡原本的圖示選擇網格 (AVAILABLE_ICONS.map) 已經被徹底移除了！ */}
+                {draftName.trim() && draftName.trim() !== editingCategory.name && (
+                    <p className="text-[11px] text-amber-600 mb-3 ml-8 font-medium">
+                        儲存時將自動同步更新歷史交易與固定收支中的類別名稱
+                    </p>
+                )}
 
-                <div className="flex flex-wrap gap-2 mb-4 max-h-32 overflow-y-auto">
-                    {editingCategory.subs.map(s => (
+                <div className="flex flex-wrap gap-2 my-4 max-h-32 overflow-y-auto">
+                    {draftSubs.map(s => (
                         <span key={s} className="bg-stone-100 px-3 py-1 rounded-full text-sm flex items-center gap-1 text-stone-600 border border-stone-200">
-                            {s} 
-                            <button onClick={() => handleDeleteSubCategory(editingCategory.name, s)} className="text-stone-400 hover:text-red-500 w-4 h-4 flex items-center justify-center rounded-full hover:bg-red-50"><Icon name="x" size={12}/></button>
+                            {s}
+                            <button
+                                type="button"
+                                onClick={() => setDraftSubs(prev => prev.filter(item => item !== s))}
+                                className="text-stone-400 hover:text-red-500 w-4 h-4 flex items-center justify-center rounded-full hover:bg-red-50"
+                            >
+                                <Icon name="x" size={12}/>
+                            </button>
                         </span>
                     ))}
                 </div>
                 <div className="flex gap-2 mb-6">
-                    <input id="newSubCat" className="flex-1 border border-stone-200 p-2 rounded-lg text-sm outline-none focus:border-rose-500 transition-colors" placeholder="新增子類別" />
-                    <button onClick={() => { const input = document.getElementById('newSubCat'); handleAddSubCategory(editingCategory.name, input.value); input.value = ''; input.focus(); }} className="bg-rose-500 text-white px-4 py-2 rounded-lg text-sm font-bold shadow-sm hover:bg-rose-600 active:scale-95 transition-all">新增</button>
+                    <input
+                        value={newSubInput}
+                        onChange={e => setNewSubInput(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleAddSub(); } }}
+                        className="flex-1 border border-stone-200 p-2 rounded-lg text-sm outline-none focus:border-rose-500 transition-colors"
+                        placeholder="新增子類別"
+                    />
+                    <button
+                        type="button"
+                        onClick={handleAddSub}
+                        className="bg-rose-500 text-white px-4 py-2 rounded-lg text-sm font-bold shadow-sm hover:bg-rose-600 active:scale-95 transition-all"
+                    >
+                        新增
+                    </button>
                 </div>
                 <div className="pt-4 border-t border-stone-100 flex flex-col gap-3">
-                    <button onClick={() => { handleDeleteCategory(editingCategory.name); setModal('cat'); }} className="w-full text-red-400 text-xs py-2 hover:bg-red-50 rounded-lg flex items-center justify-center gap-1 transition-colors"><Icon name="trash-2" size={14} /> 刪除此主類別</button>
+                    <button
+                        type="button"
+                        onClick={() => { handleDeleteCategory(editingCategory.name); setModal('cat'); }}
+                        className="w-full text-red-400 text-xs py-2 hover:bg-red-50 rounded-lg flex items-center justify-center gap-1 transition-colors"
+                    >
+                        <Icon name="trash-2" size={14} /> 刪除此主類別
+                    </button>
                     <div className="flex gap-3">
-                        <button onClick={() => setModal('cat')} className="flex-1 py-3 rounded-xl bg-stone-100 text-stone-500 font-bold hover:bg-stone-200 transition-colors">取消</button>
-                        <button onClick={handleSaveCategoryChanges} className="flex-1 py-3 rounded-xl bg-stone-800 text-white font-bold shadow-lg hover:bg-stone-900 transition-transform active:scale-95">確定儲存</button>
+                        <button type="button" onClick={() => setModal('cat')} disabled={saving} className="flex-1 py-3 rounded-xl bg-stone-100 text-stone-500 font-bold hover:bg-stone-200 transition-colors">取消</button>
+                        <button type="button" onClick={handleSave} disabled={saving} className="flex-1 py-3 rounded-xl bg-stone-800 text-white font-bold shadow-lg hover:bg-stone-900 transition-transform active:scale-95 disabled:opacity-60">
+                            {saving ? '同步中...' : '確定儲存'}
+                        </button>
                     </div>
                 </div>
             </div>

@@ -1,11 +1,14 @@
-import React from 'react';
-import { Icon } from './Icon'; // 引入圖示工具
-import { ACCOUNT_TYPES, CURRENCIES } from '../constants'; // 引入帳戶類型與幣別常數
+import { Icon } from './Icon';
+import { ACCOUNT_TYPES, CURRENCIES } from '../constants';
 
-export const AccountModal = ({ editTarget, accForm, setAccForm, handleAccSubmit, setModal }) => {
+export const AccountModal = ({ editTarget, accForm, setAccForm, accounts = [], handleAccSubmit, setModal }) => {
+    const paySourceAccounts = accounts.filter(
+        a => !a.isArchived && (a.type === 'bank' || a.type === 'cash' || a.type === 'electronic') && a.id !== editTarget?.id
+    );
+
     return (
         <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-4">
-            <div className="bg-white w-full max-w-sm p-6 rounded-2xl">
+            <div className="bg-white w-full max-w-sm p-6 rounded-2xl max-h-[90vh] overflow-y-auto">
                 <h3 className="font-bold text-xl mb-4 text-stone-800">{editTarget ? '編輯帳戶' : '新增帳戶'}</h3>
                 
                 <input className="w-full p-3 bg-stone-50 rounded-lg mb-4 border border-stone-200" placeholder="名稱" value={accForm.name} onChange={e=>setAccForm({...accForm, name:e.target.value})}/>
@@ -15,16 +18,41 @@ export const AccountModal = ({ editTarget, accForm, setAccForm, handleAccSubmit,
                 </select>
 
                 {accForm.type === 'credit' && (
-                    <div className="flex items-center gap-2 mb-4 bg-blue-50 p-3 rounded-lg border border-blue-100">
-                        <Icon name="calendar-days" size={18} className="text-blue-500"/>
-                        <span className="text-sm font-bold text-blue-700 whitespace-nowrap">每月結帳日</span>
-                        <input 
-                            type="number" min="1" max="31" 
-                            className="w-full p-1 bg-white rounded border border-blue-200 text-center font-bold tabular-nums" 
-                            value={accForm.closingDay || '27'} 
-                            onChange={e=>setAccForm({...accForm, closingDay:e.target.value})}
-                        />
-                        <span className="text-sm font-bold text-blue-700">日</span>
+                    <div className="mb-4 bg-blue-50 p-3.5 rounded-xl border border-blue-100 space-y-2.5">
+                        <div className="grid grid-cols-2 gap-2">
+                            <div className="flex items-center gap-1.5">
+                                <Icon name="calendar-days" size={16} className="text-blue-500 shrink-0"/>
+                                <span className="text-xs font-bold text-blue-700 whitespace-nowrap">結帳日</span>
+                                <input 
+                                    type="number" min="1" max="31" 
+                                    className="w-full p-1 bg-white rounded border border-blue-200 text-center font-bold tabular-nums text-sm" 
+                                    value={accForm.closingDay || '27'} 
+                                    onChange={e=>setAccForm({...accForm, closingDay:e.target.value})}
+                                />
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-bold text-blue-700 whitespace-nowrap">繳款日</span>
+                                <input 
+                                    type="number" min="1" max="31" 
+                                    className="w-full p-1 bg-white rounded border border-blue-200 text-center font-bold tabular-nums text-sm" 
+                                    value={accForm.paymentDueDay || '15'} 
+                                    onChange={e=>setAccForm({...accForm, paymentDueDay:e.target.value})}
+                                />
+                            </div>
+                        </div>
+                        <div>
+                            <label className="text-[11px] font-bold text-blue-700 block mb-1">指定扣款帳戶（用於卡費預警與一鍵繳款）</label>
+                            <select
+                                className="w-full p-2 bg-white rounded-lg border border-blue-200 text-sm font-bold text-stone-700 outline-none"
+                                value={accForm.autoPaymentAccount || ''}
+                                onChange={e => setAccForm({ ...accForm, autoPaymentAccount: e.target.value })}
+                            >
+                                <option value="">不指定（自動對應銀行帳戶）</option>
+                                {paySourceAccounts.map(a => (
+                                    <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>
+                                ))}
+                            </select>
+                        </div>
                     </div>
                 )}
 

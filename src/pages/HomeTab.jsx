@@ -7,9 +7,10 @@ import { OFFSET_ACCOUNT_ID } from '../constants';
 export const HomeTab = ({
     currentLedgerMonth, changeMonthStep,
     homeFilter, setHomeFilter,
-    transactions, currentBook, accounts, exchangeRates,
-    stats, monthlyBudget, groupedTransactions,
-    openTxModal, deleteData, getCategoryIcon, handleUndoRepayment,
+    transactions, accounts, exchangeRates,
+    stats, homeInsight, groupedTransactions,
+    openTxModal, onDuplicateTx, requestDeleteTx, getCategoryIcon, handleUndoRepayment,
+    setModal,
     isPrivacyMode
 }) => {
     const [searchQuery, setSearchQuery] = useState('');
@@ -20,9 +21,8 @@ export const HomeTab = ({
     const searchResult = useMemo(() => {
         if (!isSearching) return null;
         const q = trimmedQuery.toLowerCase();
-        const bookTxs = transactions.filter(t => (t.bookId || 'main') === currentBook.id);
 
-        const matched = bookTxs.filter(tx => {
+        const matched = transactions.filter(tx => {
             const fromAcc = accounts.find(a => a.id === tx.accountId);
             const toAcc = accounts.find(a => a.id === tx.toAccountId);
 
@@ -71,7 +71,7 @@ export const HomeTab = ({
             totalExp,
             grouped: Object.entries(groups).sort((a, b) => b[0].localeCompare(a[0]))
         };
-    }, [isSearching, trimmedQuery, transactions, currentBook.id, accounts, exchangeRates, homeFilter]);
+    }, [isSearching, trimmedQuery, transactions, accounts, exchangeRates, homeFilter]);
 
     const displayGroups = isSearching ? searchResult.grouped : groupedTransactions;
 
@@ -131,24 +131,16 @@ export const HomeTab = ({
                 </div>
             ) : (() => {
                 if (homeFilter === 'all' || homeFilter === 'inout') {
-                    const [y, m] = currentLedgerMonth.split('-').map(Number);
-                    const lmDate = new Date(y, m - 2, 1);
-                    const lmStr = `${lmDate.getFullYear()}-${String(lmDate.getMonth() + 1).padStart(2, '0')}`;
-                    
-                    let lastMonthInc = 0;
-                    transactions.forEach(t => {
-                        if ((t.bookId || 'main') === currentBook.id && String(t.date).startsWith(lmStr) && t.type === 'income') {
-                            lastMonthInc += getBaseAmt(t, accounts, exchangeRates);
-                        }
-                    });
+                    const budgetInfo = homeInsight || { budget: 0, spent: stats.exp || 0, remaining: 0, pct: 0, isOver: false, isNear: false, icon: 'thumbs-up' };
+                    const barPct = Math.min(100, Math.max(0, budgetInfo.pct));
+                    const barColor = budgetInfo.isOver ? 'bg-rose-500' : (budgetInfo.isNear ? 'bg-amber-400' : 'bg-emerald-500');
+                    const statusIconColor = budgetInfo.isOver ? 'text-rose-500' : (budgetInfo.isNear ? 'text-amber-500' : 'text-emerald-500');
+                    const statusText = budgetInfo.budget > 0
+                        ? (budgetInfo.isOver
+                            ? `超出月預算 $${fmt(Math.abs(budgetInfo.remaining))}`
+                            : `月預算剩餘 $${fmt(budgetInfo.remaining)}`)
+                        : '尚未設定月預算（點此設定）';
 
-                    const baseQuota = lastMonthInc > 0 ? lastMonthInc : monthlyBudget;
-                    const realRemaining = baseQuota - stats.exp;
-                    const isWarning = realRemaining < 0;
-                    const insightText = isWarning
-                        ? `透支 $${fmt(Math.abs(realRemaining))} (已超上月總收入)`
-                        : `安全餘額 $${fmt(realRemaining)}`;
-                    
                     return (
                         <div className="rounded-xl p-6 text-white shadow-lg relative overflow-hidden bg-gradient-to-br from-orange-400 to-rose-600 transition-all duration-300">
                             <p className="text-white/80 text-xs mb-1">本月帳面結餘</p>
@@ -157,9 +149,26 @@ export const HomeTab = ({
                                 <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">收入</p><p className="font-bold text-white">+${fmt(stats.inc)}</p></div>
                                 <div className="flex-1 p-3 bg-white/20 rounded-lg backdrop-blur-sm"><p className="text-xs text-white/80">支出</p><p className="font-bold text-white">-${fmt(stats.exp)}</p></div>
                             </div>
-                            <div className="mt-4 bg-white p-2 rounded-lg text-xs flex items-center gap-2 font-bold text-stone-700 shadow-sm">
-                                <Icon name={isWarning ? "alert-triangle" : "thumbs-up"} size={14} className={isWarning ? "text-rose-500" : "text-emerald-500"}/> 
-                                {insightText}
+                            <div
+                                onClick={() => setModal && setModal('budget')}
+                                className="mt-4 bg-white p-2.5 rounded-lg text-xs font-bold text-stone-700 shadow-sm space-y-1.5 cursor-pointer hover:bg-stone-50 transition-colors"
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="flex items-center gap-1.5">
+                                        <Icon name={budgetInfo.icon} size={14} className={statusIconColor}/>
+                                        {statusText}
+                                    </span>
+                                    {budgetInfo.budget > 0 && (
+                                        <span className="text-[11px] text-stone-400 tabular-nums shrink-0">
+                                            {Math.round(budgetInfo.pct)}% / ${fmt(budgetInfo.budget)}
+                                        </span>
+                                    )}
+                                </div>
+                                {budgetInfo.budget > 0 && (
+                                    <div className="h-1.5 w-full bg-stone-100 rounded-full overflow-hidden">
+                                        <div className={`h-full rounded-full transition-all duration-300 ${barColor}`} style={{ width: `${barPct}%` }} />
+                                    </div>
+                                )}
                             </div>
                         </div>
                     );
@@ -298,15 +307,26 @@ export const HomeTab = ({
                                                             {isForeign && <p className="text-[11px] text-stone-400 mt-0.5 font-bold">({acc.currency} {fmt(tx.amount)})</p>}
                                                         </div>
                                                         
-                                                        <div className="mt-1.5 flex items-center justify-end">
+                                                        <div className="mt-1.5 flex items-center justify-end gap-1">
                                                             {tx.type === 'repayment' ? (
                                                                 <button onClick={(e)=>{e.stopPropagation(); handleUndoRepayment(tx);}} className="text-stone-300 hover:text-blue-500 p-1 transition-colors" title="還原此筆還款">
                                                                     <Icon name="rotate-ccw" size={15}/>
                                                                 </button>
                                                             ) : (
-                                                                <button onClick={(e)=>{e.stopPropagation(); if(confirm('確定要刪除這筆交易嗎？')) deleteData('transactions', tx.id);}} className="text-stone-300 hover:text-rose-500 p-1 transition-colors">
-                                                                    <Icon name="trash-2" size={15}/>
-                                                                </button>
+                                                                <React.Fragment>
+                                                                    {onDuplicateTx && (
+                                                                        <button
+                                                                            onClick={(e)=>{e.stopPropagation(); onDuplicateTx(tx);}}
+                                                                            className="text-stone-300 hover:text-amber-500 p-1 transition-colors"
+                                                                            title="複製再記一筆"
+                                                                        >
+                                                                            <Icon name="copy" size={14}/>
+                                                                        </button>
+                                                                    )}
+                                                                    <button onClick={(e)=>{e.stopPropagation(); requestDeleteTx(tx);}} className="text-stone-300 hover:text-rose-500 p-1 transition-colors" title="刪除">
+                                                                        <Icon name="trash-2" size={15}/>
+                                                                    </button>
+                                                                </React.Fragment>
                                                             )}
                                                         </div>
                                                     </div>

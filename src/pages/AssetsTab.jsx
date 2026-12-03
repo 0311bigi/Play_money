@@ -4,9 +4,10 @@ import { safeNum, maskAmt, getLocalToday, getLocalMonth, normalizeHoldings } fro
 import { ACCOUNT_TYPES } from '../constants';
 
 export const AssetsTab = ({
-    stats, retireProgress, retirementInsight, retirement, recurring,
-    accounts, exchangeRates, transactions, trendData, analysisData,
-    setEditTarget, setAccForm, setModal, setViewingAccount, setAccountDetailMonth, currentLedgerMonth,
+    stats, retireProgress, retirementInsight, recurring,
+    accounts, exchangeRates, trendData, analysisData,
+    assetSnapshots = {}, milestonesConfig = {}, handleSaveMilestoneDate,
+    setEditTarget, setModal, setViewingAccount, setAccountDetailMonth, currentLedgerMonth,
     dragItem, dragOverItem, handleSort, handleMoveAccount, openAccModalCorrect, deleteData,
     setHoldingForm, setNewMarketValue, showArchived, setShowArchived,
     isPrivacyMode
@@ -24,25 +25,49 @@ export const AssetsTab = ({
         return sum + (parseFloat(r.amount) * rate);
     }, 0);
 
-    // 改用 useLedgerStats 精準計算的已出帳未繳金額（排除未來分期、刷退與未到期預約轉帳干擾）
+    // 改用 useLedgerStats 精準計算的已出帳未繳金額（優先依信用卡設定的指定扣款帳戶比對，無寫死銀行名稱）
     const calculateBilledDebt = (acc) => stats.creditSummaries?.[acc.id]?.billedUnpaid || 0;
 
-    const getBankBal = (keyword, exclude = null) => accounts.filter(a => a.type === 'bank' && a.name.includes(keyword) && (!exclude || !a.name.includes(exclude)) && !a.isArchived).reduce((s, a) => s + (stats.bals[a.id] || 0) * getRate(a.id), 0);
-    const getCardBilledDebt = (keyword) => accounts.filter(a => a.type === 'credit' && a.name.includes(keyword) && !a.isArchived).reduce((s, a) => s + calculateBilledDebt(a) * getRate(a.id), 0);
-    const getOtherCardBilledDebt = () => accounts.filter(a => a.type === 'credit' && !a.name.includes('台新') && !a.name.includes('匯豐') && !a.name.includes('大戶') && !a.isArchived).reduce((s, a) => s + calculateBilledDebt(a) * getRate(a.id), 0);
+    const activeBankAccounts = accounts.filter(a => a.type === 'bank' && !a.isArchived);
+    const activeLiquidPayAccounts = accounts.filter(a => (a.type === 'bank' || a.type === 'cash' || a.type === 'electronic') && !a.isArchived);
 
-    const tsBank = getBankBal('台新'); const tsDebt = getCardBilledDebt('台新');
-    const hsbcBank = getBankBal('匯豐'); const hsbcDebt = getCardBilledDebt('匯豐');
-    const dawhoBank = getBankBal('大戶'); const dawhoDebt = getCardBilledDebt('大戶');
-    const spBank = getBankBal('永豐', '大戶'); const otherDebt = getOtherCardBilledDebt(); 
+    const resolvePayingAccount = (card) => {
+        if (card.autoPaymentAccount) {
+            const explicit = activeLiquidPayAccounts.find(a => a.id === card.autoPaymentAccount);
+            if (explicit) return explicit;
+        }
+        // 未指定扣款帳戶時，優先比對與卡片名稱前 2 字相符的銀行帳戶，其次取第一個活期銀行帳戶
+        const cardPrefix = String(card.name || '').trim().slice(0, 2);
+        if (cardPrefix.length >= 2) {
+            const matchedBank = activeBankAccounts.find(b => String(b.name || '').includes(cardPrefix));
+            if (matchedBank) return matchedBank;
+        }
+        return activeBankAccounts[0] || null;
+    };
+
+    const debtByPayAcc = {};
+    let totalBilledCardDebt = 0;
+    accounts
+        .filter(a => a.type === 'credit' && !a.isArchived)
+        .forEach(card => {
+            const billedTwd = calculateBilledDebt(card) * getRate(card.id);
+            if (billedTwd <= 0) return;
+            totalBilledCardDebt += billedTwd;
+            const payAcc = resolvePayingAccount(card);
+            if (payAcc) {
+                if (!debtByPayAcc[payAcc.id]) debtByPayAcc[payAcc.id] = { acc: payAcc, debt: 0 };
+                debtByPayAcc[payAcc.id].debt += billedTwd;
+            }
+        });
 
     const cardWarnings = [];
-    if (tsDebt > 0 && tsBank < tsDebt) cardWarnings.push(`台新缺 $${fmt(tsDebt - tsBank)}`);
-    if (hsbcDebt > 0 && hsbcBank < hsbcDebt) cardWarnings.push(`匯豐缺 $${fmt(hsbcDebt - hsbcBank)}`);
-    if (dawhoDebt > 0 && dawhoBank < dawhoDebt) cardWarnings.push(`大戶缺 $${fmt(dawhoDebt - dawhoBank)}`);
-    if (otherDebt > 0 && spBank < otherDebt) cardWarnings.push(`永豐缺 $${fmt(otherDebt - spBank)}`);
+    Object.values(debtByPayAcc).forEach(({ acc: payAcc, debt }) => {
+        const payBalTwd = (stats.bals[payAcc.id] || 0) * getRate(payAcc.id);
+        if (payBalTwd < debt) {
+            cardWarnings.push(`${payAcc.name} 缺 $${fmt(debt - payBalTwd)}`);
+        }
+    });
 
-    const mainPower = dawhoBank + spBank; 
     const lastMonthIncome = trendData[4] ? trendData[4].income : 0;
     const estimatedCurrentIncome = Math.max(stats.inc, lastMonthIncome);
     const installmentExp = stats.installmentExp || 0;
@@ -51,21 +76,20 @@ export const AssetsTab = ({
     const isTrulyOverdrawn = stats.exp > estimatedCurrentIncome;
     const isOverdrawnDueToInstallment = isTrulyOverdrawn && installmentExp > 0 && regularExp <= estimatedCurrentIncome;
 
-    const liquidAssets = accounts
-        .filter(a => (a.type === 'cash' || a.type === 'bank' || a.type === 'electronic') && !a.isArchived)
+    const liquidAssets = activeLiquidPayAccounts
         .reduce((sum, a) => {
             const rawBal = stats.bals[a.id] || 0;
             const rate = exchangeRates[a.currency] || 1;
             return sum + (rawBal * rate);
         }, 0);
 
-    let aiMessage = ""; let aiIcon = "bot"; let aiColor = "bg-sky-50 text-sky-600 border-sky-100";
+    let aiMessage, aiIcon, aiColor;
 
-    if (thisMonthRemainingFixedCost > 0 && mainPower < thisMonthRemainingFixedCost) {
-        aiMessage = `🛑 生存紅線警告：永豐與大戶餘額 ($${fmt(mainPower)}) 已不夠支付本月剩餘的固定帳單 ($${fmt(thisMonthRemainingFixedCost)})！在月底薪水入帳前，請絕對停止非必要花費！`;
+    if (thisMonthRemainingFixedCost > 0 && liquidAssets < thisMonthRemainingFixedCost) {
+        aiMessage = `🛑 生存紅線警告：目前流動資產 ($${fmt(liquidAssets)}) 已不夠支付本月剩餘的固定帳單 ($${fmt(thisMonthRemainingFixedCost)})！在月底薪水入帳前，請務必控制非必要花費！`;
         aiIcon = "alert-octagon"; aiColor = "bg-rose-50 text-rose-600 border-rose-200 ring-1 ring-rose-200";
     } else if (cardWarnings.length > 0) {
-        aiMessage = `⚠️ 卡費轉帳提醒：以下專戶餘額不足以扣繳「已出帳本期卡費」，請記得於繳款日前安排轉帳 👉 ${cardWarnings.join('、')}。`;
+        aiMessage = `⚠️ 卡費轉帳提醒：以下指定扣款帳戶餘額不足以扣繳「已出帳本期卡費」，請記得於繳款日前安排轉帳 👉 ${cardWarnings.join('、')}。`;
         aiIcon = "bell-ring"; aiColor = "bg-orange-50 text-orange-600 border-orange-200";
     } else if (isOverdrawnDueToInstallment) {
         aiMessage = `💳 本月含既定分期款 ($${fmt(installmentExp)})，總花費 ($${fmt(stats.exp)}) 暫超上月收入水準；日常變動消費為 $${fmt(regularExp)}（仍在安全範圍），請留意預留卡費扣款即可。`;
@@ -77,45 +101,52 @@ export const AssetsTab = ({
         aiMessage = `目前帳面暫時透支 $${fmt(stats.exp - stats.inc)}${installmentExp > 0 ? `（含本月分期 $${fmt(installmentExp)}）` : ''}，以您平時的薪資水準來看資金仍在安全範圍，請安心生活。`;
         aiIcon = "coffee"; aiColor = "bg-blue-50 text-blue-600 border-blue-200";
     } else {
-        aiMessage = `✅ 財務狀態極佳！各專戶餘額充足，本期卡費防護網正常運作中。保持目前的儲蓄節奏，離退休目標會越來越近！`;
+        aiMessage = `✅ 財務狀態極佳！各扣款帳戶餘額充足，本期卡費防護網正常運作中。保持目前的儲蓄節奏，離退休目標會越來越近！`;
         aiIcon = "check-circle"; aiColor = "bg-emerald-50 text-emerald-600 border-emerald-200";
     }
 
-    // === 💡 新增：控制里程碑是否展開的狀態 & 帳戶排序模式 ===
+    // === 里程碑折疊、編輯狀態 & 帳戶排序模式 ===
     const [isMilestoneExpanded, setIsMilestoneExpanded] = React.useState(false);
+    const [editingMilestoneLevel, setEditingMilestoneLevel] = React.useState(null);
+    const [editingMilestoneDate, setEditingMilestoneDate] = React.useState('');
     const [isSortingAccounts, setIsSortingAccounts] = React.useState(false);
 
-    // === 百萬里程碑 (手動精準設定 + 天數計算核心) ===
-    const MANUAL_MILESTONES = {
-        1: '2022-10-01',
-        2: '2024-05-01',
-        3: '2025-08-01',
-        4: '2026-04-01',
-    };
-
+    // === 百萬里程碑（優先採用雲端自訂日期，其次由每月資產快照自動偵測突破月份） ===
     const milestones = useMemo(() => {
         if (!stats.totalAsset) return [];
 
         const bucketSize = 1000000;
         const currentLevel = Math.floor(stats.totalAsset / bucketSize);
         const nextLevel = currentLevel + 1;
+        const sortedSnaps = Object.entries(assetSnapshots || {})
+            .map(([month, data]) => ({ month, totalAsset: parseFloat(data?.totalAsset) || 0 }))
+            .sort((a, b) => a.month.localeCompare(b.month));
+
+        const resolveMilestoneDate = (level) => {
+            const saved = milestonesConfig?.[level] || milestonesConfig?.[String(level)];
+            if (saved) return { date: saved, auto: false };
+            const hitSnap = sortedSnaps.find(s => s.totalAsset >= level * bucketSize);
+            if (hitSnap) return { date: `${hitSnap.month}-01`, auto: true };
+            return { date: null, auto: false };
+        };
+
         const result = [];
 
         // 1. 處理已經達成的里程碑
         for (let i = currentLevel; i >= 1; i--) {
-            const dateStr = MANUAL_MILESTONES[i];
-            const prevDateStr = MANUAL_MILESTONES[i - 1];
-            const prevPrevDateStr = MANUAL_MILESTONES[i - 2];
+            const curInfo = resolveMilestoneDate(i);
+            const prevInfo = i > 1 ? resolveMilestoneDate(i - 1) : { date: null };
+            const prevPrevInfo = i > 2 ? resolveMilestoneDate(i - 2) : { date: null };
+            const dateStr = curInfo.date;
+            const prevDateStr = prevInfo.date;
+            const prevPrevDateStr = prevPrevInfo.date;
 
             let daysTaken = null;
             let speedDiff = null;
 
-            // 計算花費天數
             if (dateStr && prevDateStr) {
                 daysTaken = Math.floor((new Date(dateStr) - new Date(prevDateStr)) / 86400000);
             }
-            
-            // 計算變快/變慢
             if (daysTaken !== null && prevDateStr && prevPrevDateStr) {
                 const prevDaysTaken = Math.floor((new Date(prevDateStr) - new Date(prevPrevDateStr)) / 86400000);
                 speedDiff = daysTaken - prevDaysTaken;
@@ -124,7 +155,8 @@ export const AssetsTab = ({
             result.push({
                 level: i,
                 status: 'achieved',
-                date: dateStr || '已達成',
+                date: dateStr,
+                isAutoDate: curInfo.auto,
                 title: `第 ${i} 桶金`,
                 target: i * bucketSize,
                 daysTaken,
@@ -143,7 +175,7 @@ export const AssetsTab = ({
         });
 
         return result;
-    }, [stats.totalAsset]);
+    }, [stats.totalAsset, milestonesConfig, assetSnapshots]);
 
     // 💡 決定畫面顯示：折疊時只顯示 [0] (也就是進行中的那一筆)
     const displayMilestones = isMilestoneExpanded ? milestones : (milestones.length > 0 ? [milestones[0]] : []);
@@ -180,9 +212,15 @@ export const AssetsTab = ({
                     <span>目標 ${isPrivacyMode ? '****' : `${safeNum(Math.round(retireProgress.target/10000))} 萬`}</span>
                     <span>剩 {retireProgress.years} 年</span>
                 </p>
-                <div className={`mt-3 p-2 rounded-lg bg-white/10 text-xs flex items-start gap-2 ${retirementInsight.color}`}>
-                    <Icon name={retirementInsight.icon} size={14} className="mt-0.5"/>
-                    <span>{retirementInsight.text}</span>
+                <div className={`mt-3 p-2.5 rounded-lg bg-white/10 text-xs flex items-start gap-2 ${retirementInsight.color}`}>
+                    <Icon name={retirementInsight.icon} size={14} className="mt-0.5 shrink-0"/>
+                    <span>
+                        {retirementInsight.status === 'achieved' && '🎉 恭喜！總資產已達成設定的 FIRE 目標！'}
+                        {retirementInsight.status === 'ahead' && `🚀 近 6 月均存 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}，純儲蓄約 ${retirementInsight.estYears} 年達標（超前原定 ${retirementInsight.targetYears} 年）`}
+                        {retirementInsight.status === 'behind' && `🎯 近 6 月均存 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}，純儲蓄約需 ${retirementInsight.estYears} 年（原定 ${retirementInsight.targetYears} 年，可搭配投資複利加速）`}
+                        {retirementInsight.status === 'negative' && `📉 近 6 月均存為負（-$${fmt(Math.round(Math.abs(retirementInsight.avgMonthlySavings)))}/月），建議至分析頁檢視支出結構`}
+                        {retirementInsight.status === 'no_data' && '💡 持續記帳累積收支紀錄後，將自動推估 FIRE 達標年限'}
+                    </span>
                 </div>
             </div>
 
@@ -220,24 +258,70 @@ export const AssetsTab = ({
                                         </div>
                                     </div>
                                 ) : (
-                                    <div className="flex justify-between items-center">
-                                        <div>
-                                            <div className="font-bold text-stone-800">
-                                                {m.title} <span className="text-xs text-stone-400 font-normal">({safeNum(m.target / 10000)}萬)</span>
-                                            </div>
-                                            <div className="text-xs text-stone-400 mt-1">{m.date}</div>
-                                        </div>
-                                        <div className="text-right">
-                                            <div className="text-sm font-bold text-stone-700">
-                                                {m.daysTaken === null ? '※ 初始累積' : `${m.daysTaken} 天`}
-                                            </div>
-                                            {m.speedDiff !== null && (
-                                                <div className={`text-[10px] flex items-center justify-end gap-0.5 mt-0.5 ${m.speedDiff <= 0 ? 'text-emerald-500' : 'text-rose-400'}`}>
-                                                    <Icon name={m.speedDiff <= 0 ? "trending-down" : "trending-up"} size={10} />
-                                                    {m.speedDiff <= 0 ? `變快 ${Math.abs(m.speedDiff)} 天` : `變慢 ${m.speedDiff} 天`}
+                                    <div className="space-y-2">
+                                        <div className="flex justify-between items-center">
+                                            <div>
+                                                <div className="font-bold text-stone-800">
+                                                    {m.title} <span className="text-xs text-stone-400 font-normal">({safeNum(m.target / 10000)}萬)</span>
                                                 </div>
-                                            )}
+                                                <div className="text-xs text-stone-400 mt-1 flex items-center gap-1.5">
+                                                    <span>{m.date || '未設定達成日'}</span>
+                                                    {m.isAutoDate && <span className="text-[10px] bg-stone-200/70 text-stone-500 px-1.5 py-0.2 rounded">快照推估</span>}
+                                                    {handleSaveMilestoneDate && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setEditingMilestoneLevel(m.level);
+                                                                setEditingMilestoneDate(m.date || getLocalToday());
+                                                            }}
+                                                            className="text-stone-400 hover:text-rose-500 p-0.5 transition-colors"
+                                                            title="編輯達成日期"
+                                                        >
+                                                            <Icon name="edit-2" size={12}/>
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+                                            <div className="text-right">
+                                                <div className="text-sm font-bold text-stone-700">
+                                                    {m.daysTaken === null ? (m.level === 1 ? '※ 初始累積' : '已達成') : `${m.daysTaken} 天`}
+                                                </div>
+                                                {m.speedDiff !== null && (
+                                                    <div className={`text-[10px] flex items-center justify-end gap-0.5 mt-0.5 ${m.speedDiff <= 0 ? 'text-emerald-500' : 'text-rose-400'}`}>
+                                                        <Icon name={m.speedDiff <= 0 ? "trending-down" : "trending-up"} size={10} />
+                                                        {m.speedDiff <= 0 ? `變快 ${Math.abs(m.speedDiff)} 天` : `變慢 ${m.speedDiff} 天`}
+                                                    </div>
+                                                )}
+                                            </div>
                                         </div>
+                                        {editingMilestoneLevel === m.level && (
+                                            <div className="flex items-center gap-2 pt-2 border-t border-stone-200/70">
+                                                <input
+                                                    type="date"
+                                                    value={editingMilestoneDate}
+                                                    onChange={e => setEditingMilestoneDate(e.target.value)}
+                                                    className="flex-1 p-1.5 bg-white border border-stone-200 rounded-lg text-xs font-bold text-stone-700"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        if (!editingMilestoneDate) return;
+                                                        await handleSaveMilestoneDate(m.level, editingMilestoneDate);
+                                                        setEditingMilestoneLevel(null);
+                                                    }}
+                                                    className="px-3 py-1.5 bg-rose-500 text-white rounded-lg text-xs font-bold"
+                                                >
+                                                    儲存
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEditingMilestoneLevel(null)}
+                                                    className="px-2 py-1.5 bg-stone-100 text-stone-500 rounded-lg text-xs font-bold"
+                                                >
+                                                    取消
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
                                 )}
                             </div>
@@ -249,11 +333,11 @@ export const AssetsTab = ({
             <div className={`p-4 rounded-xl border shadow-sm flex gap-3 transition-colors ${aiColor}`}>
                 <div className="shrink-0 mt-1"><Icon name={aiIcon} size={24} /></div>
                 <div>
-                    <h4 className="font-bold text-sm mb-1 flex items-center gap-2">AI 專屬財務管家 <span className="text-[10px] bg-white/60 px-1.5 rounded uppercase tracking-wider border border-black/5">客製化</span></h4>
+                    <h4 className="font-bold text-sm mb-1 flex items-center gap-2">AI 專屬財務管家 <span className="text-[10px] bg-white/60 px-1.5 rounded uppercase tracking-wider border border-black/5">智慧監控</span></h4>
                     <p className="text-xs leading-relaxed opacity-90">{aiMessage}</p>
                     <div className="mt-3 flex flex-wrap gap-2 text-[10px] font-bold opacity-80">
                         <span className="bg-white/60 px-2 py-1 rounded">流動資產: ${fmt(liquidAssets)}</span>
-                        <span className="bg-white/60 px-2 py-1 rounded">大戶+永豐活水: ${fmt(mainPower)}</span>
+                        {totalBilledCardDebt > 0 && <span className="bg-white/60 px-2 py-1 rounded">已出帳卡費: ${fmt(totalBilledCardDebt)}</span>}
                         <span className="bg-white/60 px-2 py-1 rounded">本月剩餘固定扣款: ${fmt(thisMonthRemainingFixedCost)}</span>
                         {installmentExp > 0 && <span className="bg-white/60 px-2 py-1 rounded">本月分期: ${fmt(installmentExp)}</span>}
                     </div>

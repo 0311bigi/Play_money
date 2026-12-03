@@ -1,10 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Icon } from './components/Icon';
-import { DEFAULT_CATS, ACCOUNT_TYPES, CURRENCIES, DEFAULT_RATES, CATEGORY_COLORS, FALLBACK_COLORS, AVAILABLE_ICONS, OFFSET_ACCOUNT_ID } from './constants';
+import { DEFAULT_CATS, CURRENCIES, DEFAULT_RATES, OFFSET_ACCOUNT_ID } from './constants';
 import { BudgetModal } from './components/BudgetModal';
 import { AccountModal } from './components/AccountModal';
 import { TransactionModal } from './components/TransactionModal';
-import { TransactionList } from './components/TransactionList';
 import { RecurringModal } from './components/RecurringModal';
 import { CategoryListModal, CategoryEditModal } from './components/CategoryModals';
 import { RetireModal } from './components/RetireModal';
@@ -12,14 +11,17 @@ import { ExchangeRateModal } from './components/ExchangeRateModal';
 import { MarketValueModal } from './components/MarketValueModal';
 import { AssetSnapshotModal } from './components/AssetSnapshotModal';
 import { SettleModal } from './components/SettleModal';
+import { InstallmentDeleteModal } from './components/InstallmentDeleteModal';
 import { NavBtn, Header } from './components/Layout';
-import { useLedgerStats, getBaseAmt } from './hooks/useLedgerStats';
+import { useLedgerStats } from './hooks/useLedgerStats';
 import { DebtsTab } from './pages/DebtsTab';
 import { SettingsTab } from './pages/SettingsTab';
 import { AnalysisTab } from './pages/AnalysisTab';
 import { AssetsTab } from './pages/AssetsTab';
 import { HomeTab } from './pages/HomeTab';
-import { getLocalToday, getLocalMonth, addMonths, getDayOfWeek, safeNum, maskAmt, fetchLiveExchangeRates, normalizeHoldings, applyStockTradeToHoldings, revertStockTradeFromHoldings, decomposeSettlementLegs } from './utils';
+import { AccountDetailPage } from './pages/AccountDetailPage';
+import { getLocalToday, getLocalMonth, addMonths, safeNum, fetchLiveExchangeRates, normalizeHoldings, applyStockTradeToHoldings, revertStockTradeFromHoldings, decomposeSettlementLegs, evaluateAmountExpression, parseInstallmentNote, findRelatedInstallmentTxs } from './utils';
+import { exportTransactionsToExcel, parseImportedExcelRows } from './utils/excelIO';
 
 function App() {
     const [sdkReady, setSdkReady] = useState(false);
@@ -37,10 +39,16 @@ function App() {
     const [recurring, setRecurring] = useState([]);
     const [retirement, setRetirement] = useState({ currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2 });
     const [exchangeRates, setExchangeRates] = useState(DEFAULT_RATES);
+    const [ratePrefs, setRatePrefs] = useState({ autoUpdate: true, locked: [] });
+    const [configLoaded, setConfigLoaded] = useState(false);
+    const [milestonesConfig, setMilestonesConfig] = useState({
+        1: '2022-10-01',
+        2: '2024-05-01',
+        3: '2025-08-01',
+        4: '2026-04-01'
+    });
     const [assetSnapshots, setAssetSnapshots] = useState({});
     const [monthlyBudget, setMonthlyBudget] = useState(30000);
-    const [books, setBooks] = useState([]);
-    const [currentBook, setCurrentBook] = useState({ id:'main', name:'日常帳本', currency:'TWD' });
 
     const [currentLedgerMonth, setCurrentLedgerMonth] = useState(getLocalMonth());
     const [analysisMode, setAnalysisMode] = useState('month'); 
@@ -50,7 +58,7 @@ function App() {
     
     const [modal, setModal] = useState(null); 
     const [editTarget, setEditTarget] = useState(null);
-    const [selectedCategory, setSelectedCategory] = useState(null); 
+    const [installmentDeleteTarget, setInstallmentDeleteTarget] = useState(null); 
     
     const [txForm, setTxForm] = useState({ type:'expense', amount:'', toAmount:'', category:'', subCategory:'', accountId:'', toAccountId:'', debtor:'', date:getLocalToday(), note:'', currency:'TWD' });
     const [editingTx, setEditingTx] = useState(null);
@@ -61,8 +69,9 @@ function App() {
     const [newCatForm, setNewCatForm] = useState({ name: '', type: 'expense', icon: 'tag' });
     
     const [isAdvanceSplit, setIsAdvanceSplit] = useState(false);
-    const [splitData, setSplitData] = useState({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
+    const [splitData, setSplitData] = useState({ advances:[{debtor:'',amount:''}] });
     const [stockForm, setStockForm] = useState({ enabled: false, symbol: '', shares: '' });
+    const [redeemSplit, setRedeemSplit] = useState({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
     const [settlementLegs, setSettlementLegs] = useState([
         { direction: 'in', accountId: '', amount: '' },
         { direction: 'out', accountId: '', amount: '' }
@@ -99,6 +108,7 @@ function App() {
     const dragItem = useRef(null);
     const dragOverItem = useRef(null);
     const lastSavedSnapshotKey = useRef('');
+    const hasAutoFetchedRates = useRef(false);
 
     const saveData = async (col, data, id=null) => {
         if (!user || !fbRef.current || !dbRef.current) return;
@@ -274,25 +284,6 @@ function App() {
         let accountsLoaded = false;
         let recurringLoaded = false;
         let isCheckingRecurring = false;
-        
-        const checkAutoPay = async (accs) => {
-            const m = getLocalMonth();
-            const cards = accs.filter(a => a.type==='credit' && a.autoPayment && a.autoPaymentAccount);
-            if (cards.length === 0) return;
-            const batch = fbRef.current.writeBatch(dbRef.current);
-            let hasUpd = false;
-            cards.forEach(c => {
-                if (c.lastAutoPaymentMonth !== m && new Date().getDate() >= parseInt(c.paymentDueDay||15)) {
-                    const customAutoRef = fbRef.current.doc(fbRef.current.collection(userRef, 'transactions'), `auto_${c.id}_${m}`);
-                    batch.set(customAutoRef, {
-                        type: 'transfer', amount: 0, category: '自動繳款', accountId: c.autoPaymentAccount, toAccountId: c.id, date: getLocalToday(), bookId: 'main', note: `[系統] 卡費 (${c.name})`, createdAt: new Date().toISOString()
-                    });
-                    batch.update(fbRef.current.doc(userRef, 'accounts', c.id), { lastAutoPaymentMonth: m });
-                    hasUpd = true;
-                }
-            });
-            if (hasUpd) await batch.commit();
-        };
 
         const checkRecurring = async (recs, accs) => {
             if (isCheckingRecurring) return;
@@ -367,7 +358,6 @@ function App() {
                 latestAccounts = a;
                 accountsLoaded = true;
                 setAccounts(a); 
-                checkAutoPay(a); 
                 if (recurringLoaded) checkRecurring(latestRecurring, latestAccounts);
             }),
             fbRef.current.onSnapshot(fbRef.current.doc(userRef, 'settings', 'config'), d => { 
@@ -375,7 +365,17 @@ function App() {
                     const data = d.data();
                     if (data.categories) setCategories(data.categories); 
                     if (data.budget) setMonthlyBudget(data.budget); 
-                } 
+                    if (data.ratePrefs) {
+                        setRatePrefs({
+                            autoUpdate: data.ratePrefs.autoUpdate !== false,
+                            locked: Array.isArray(data.ratePrefs.locked) ? data.ratePrefs.locked : []
+                        });
+                    }
+                    if (data.milestones) {
+                        setMilestonesConfig(prev => ({ ...prev, ...data.milestones }));
+                    }
+                }
+                setConfigLoaded(true);
             }),
             fbRef.current.onSnapshot(fbRef.current.doc(userRef, 'settings', 'rates'), d => { 
                 if(d.exists()) setExchangeRates(prev => ({ ...prev, ...d.data() })); 
@@ -393,9 +393,6 @@ function App() {
                 recurringLoaded = true;
                 setRecurring(r);
                 if (accountsLoaded) checkRecurring(latestRecurring, latestAccounts);
-            }),
-            fbRef.current.onSnapshot(fbRef.current.collection(userRef, 'books'), s => {
-                setBooks([{id:'main',name:'日常帳本',currency:'TWD'},...s.docs.map(d=>({id:d.id,...d.data()}))]);
             })
         ];
         setLoading(false);
@@ -403,15 +400,19 @@ function App() {
     }, [user, sdkReady]);
     
     useEffect(() => {
-        if (!user || !sdkReady) return;
+        if (!user || !sdkReady || !configLoaded || hasAutoFetchedRates.current) return;
+        hasAutoFetchedRates.current = true;
+        if (ratePrefs?.autoUpdate === false) return;
+
         let isCancelled = false;
+        const lockedSet = new Set(ratePrefs?.locked || []);
         const autoFetchRates = async () => {
             try {
                 const { rates } = await fetchLiveExchangeRates();
                 if (isCancelled) return;
                 const fetchedRates = {};
                 CURRENCIES.forEach(c => {
-                    if (c === 'TWD') return;
+                    if (c === 'TWD' || lockedSet.has(c)) return;
                     const val = parseFloat(rates[c]);
                     if (Number.isFinite(val) && val > 0) {
                         fetchedRates[c] = val;
@@ -429,7 +430,7 @@ function App() {
         };
         autoFetchRates();
         return () => { isCancelled = true; };
-    }, [user, sdkReady]); 
+    }, [user, sdkReady, configLoaded, ratePrefs]); 
 
     // 💡 關鍵修復：優先處理分期付款（包含新增與將舊交易修改為分期）
     const handleTxSave = async () => {
@@ -484,7 +485,7 @@ function App() {
                         accountId: tr.fromAccountId,
                         toAccountId: tr.toAccountId,
                         date: txForm.date,
-                        bookId: currentBook.id,
+                        bookId: 'main',
                         exchangeRate: getAccRate(tr.fromAccountId),
                         note: `${notePrefix}(代收轉付過水)`,
                         createdAt: new Date(nowTime + seq * 200).toISOString()
@@ -500,7 +501,7 @@ function App() {
                         subCategory: resolvedSubCategory,
                         accountId: ex.accountId,
                         date: txForm.date,
-                        bookId: currentBook.id,
+                        bookId: 'main',
                         exchangeRate: getAccRate(ex.accountId),
                         note: txForm.note || '結算淨支出',
                         createdAt: new Date(nowTime + seq * 200).toISOString()
@@ -516,7 +517,7 @@ function App() {
                         subCategory: resolvedSubCategory,
                         accountId: inc.accountId,
                         date: txForm.date,
-                        bookId: currentBook.id,
+                        bookId: 'main',
                         exchangeRate: getAccRate(inc.accountId),
                         note: txForm.note || '結算淨收入',
                         createdAt: new Date(nowTime + seq * 200).toISOString()
@@ -532,42 +533,32 @@ function App() {
             return;
         }
 
-        let finalAmtStr = String(txForm.amount || '');
-        try {
-            const cleanStr = finalAmtStr.replace(/[+\-*/.]+$/, ''); 
-            if (/[+\-*/]/.test(cleanStr)) {
-                const result = new Function('return ' + cleanStr)();
-                if (Number.isFinite(result)) finalAmtStr = result;
-            }
-        } catch(e) {}
-        
+        const finalAmtStr = evaluateAmountExpression(txForm.amount);
         const amt = parseFloat(finalAmtStr);
         if (!amt) { alert('請輸入金額或完成計算'); return; }
 
         if (txForm.type === 'transfer') {
             if (!txForm.accountId || !txForm.toAccountId) { alert('請選擇轉出與轉入帳戶'); return; }
+            if (txForm.accountId === txForm.toAccountId) { alert('轉出與轉入帳戶不能相同'); return; }
+            const srcAcc = accounts.find(a => a.id === txForm.accountId);
+            const dstAcc = accounts.find(a => a.id === txForm.toAccountId);
+            const isSellInvestMode = !editingTx && srcAcc && srcAcc.type === 'invest' && (!dstAcc || dstAcc.type !== 'invest');
             if (!editingTx && stockForm.enabled) {
                 const sym = String(stockForm.symbol || '').trim().toUpperCase();
                 const sh = parseFloat(stockForm.shares);
                 if (!sym) { alert('請輸入或選擇股票代號'); return; }
                 if (!Number.isFinite(sh) || sh <= 0) { alert('請輸入大於 0 的股數'); return; }
             }
+            if (isSellInvestMode && redeemSplit.enabled) {
+                const principalCheck = parseFloat(redeemSplit.principalAmount);
+                if (!Number.isFinite(principalCheck) || principalCheck < 0) {
+                    alert('請輸入有效的本金金額');
+                    return;
+                }
+            }
         } else {
             if (!txForm.accountId && !isOffset) { alert('請選擇帳戶'); return; }
             if (isOffset && !offsetTargetId) { alert('請選擇要抵扣的待收對象'); return; }
-        }
-
-        if (txForm.type === 'income' && isAdvanceSplit) {
-            const principalCheck = parseFloat(splitData.principalAmount);
-            if (!splitData.sourceAccountId) { alert('請選擇本金轉出的投資帳戶'); return; }
-            if (splitData.sourceAccountId === txForm.accountId) { alert('本金轉出的投資帳戶與入帳帳戶不能相同'); return; }
-            if (isNaN(principalCheck) || principalCheck < 0) { alert('請輸入有效的本金金額'); return; }
-            if (!editingTx && stockForm.enabled) {
-                const sym = String(stockForm.symbol || '').trim().toUpperCase();
-                const sh = parseFloat(stockForm.shares);
-                if (!sym) { alert('請選擇賣出的股票標的'); return; }
-                if (!Number.isFinite(sh) || sh <= 0) { alert('請輸入大於 0 的賣出股數'); return; }
-            }
         }
 
         let finalCategory = txForm.category;
@@ -583,6 +574,7 @@ function App() {
         const currentIsAdvanceSplit = isAdvanceSplit;
         const currentSplitData = { ...splitData };
         const currentStockForm = { ...stockForm };
+        const currentRedeemSplit = { ...redeemSplit };
         const currentEditingTx = editingTx;
         const currentIsOffset = isOffset;
         const currentOffsetTargetId = offsetTargetId;
@@ -592,10 +584,11 @@ function App() {
         setInstallment({ enabled: false, periods: 3 });
         setIsAdvanceSplit(false);
         setStockForm({ enabled: false, symbol: '', shares: '' });
+        setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
 
         const base = { 
             ...txForm, 
-            bookId: currentBook.id, 
+            bookId: 'main', 
             amount: amt, 
             category: finalCategory, 
             exchangeRate: currentRate
@@ -617,6 +610,7 @@ function App() {
                 const firstPer = amt - (per * (p - 1));
                 const batch = fbRef.current.writeBatch(dbRef.current);
                 const nowTime = new Date().getTime();
+                const installmentGroupId = `inst_${nowTime}_${Math.random().toString(36).slice(2, 7)}`;
 
                 // 如果是編輯舊交易，先把舊的那一筆刪除，再拆分成 N 筆分期
                 if (currentEditingTx && currentEditingTx.id) {
@@ -630,117 +624,13 @@ function App() {
                         amount: (i === 0 ? firstPer : per),
                         date: addMonths(txForm.date, i),
                         note: `${txForm.note ? txForm.note + ' ' : ''}(${i + 1}/${p}期)`,
+                        installmentGroupId,
+                        installmentIndex: i + 1,
+                        installmentTotal: p,
                         createdAt: new Date(nowTime + i * 200).toISOString()
                     }));
                     delete itemData.id;
                     batch.set(newDocRef, itemData);
-                }
-
-                await batch.commit();
-                return;
-            }
-
-            // 💡 投資贖回（本金轉回 + 獲利/虧損自動拆分 + 選填連動扣除股數）
-            if (txForm.type === 'income' && currentIsAdvanceSplit) {
-                const principal = parseFloat(currentSplitData.principalAmount) || 0;
-                const profit = parseFloat((amt - principal).toFixed(2));
-                const sourceAcc = accounts.find(a => a.id === currentSplitData.sourceAccountId);
-                const targetAcc = accounts.find(a => a.id === txForm.accountId);
-                const sourceRate = (sourceAcc && sourceAcc.currency !== 'TWD') ? (exchangeRates[sourceAcc.currency] || 1) : 1;
-                const targetRate = (targetAcc && targetAcc.currency !== 'TWD') ? (exchangeRates[targetAcc.currency] || 1) : 1;
-                const isDiffCurrency = sourceAcc && targetAcc && sourceAcc.currency !== targetAcc.currency;
-
-                const batch = fbRef.current.writeBatch(dbRef.current);
-                const nowTime = Date.now();
-
-                if (currentEditingTx && currentEditingTx.id) {
-                    batch.delete(fbRef.current.doc(userRef, 'transactions', currentEditingTx.id));
-                }
-
-                let stockTradeMeta = null;
-                let autoNoteSuffix = txForm.note;
-                if (!currentEditingTx && currentStockForm.enabled && sourceAcc) {
-                    const sym = String(currentStockForm.symbol || '').trim().toUpperCase();
-                    const sh = parseFloat(currentStockForm.shares) || 0;
-                    if (sym && sh > 0) {
-                        const saleInSource = isDiffCurrency ? parseFloat((amt * (targetRate / sourceRate)).toFixed(2)) : amt;
-                        const costInSource = isDiffCurrency ? parseFloat((principal * (targetRate / sourceRate)).toFixed(2)) : principal;
-                        const { holdings: updatedHoldings, marketValue: updatedMarketValue } = applyStockTradeToHoldings(sourceAcc.holdings || [], {
-                            action: 'sell',
-                            symbol: sym,
-                            shares: sh,
-                            totalAmount: saleInSource,
-                            costAmount: costInSource
-                        });
-                        batch.update(fbRef.current.doc(userRef, 'accounts', sourceAcc.id), {
-                            holdings: updatedHoldings,
-                            marketValue: updatedMarketValue
-                        });
-                        stockTradeMeta = {
-                            action: 'sell',
-                            symbol: sym,
-                            shares: sh,
-                            totalAmount: saleInSource,
-                            costAmount: costInSource,
-                            investAccountId: sourceAcc.id
-                        };
-                        if (!autoNoteSuffix) autoNoteSuffix = `${sym} (${safeNum(sh)}股)`;
-                    }
-                }
-
-                // 本金轉回入帳帳戶（若虧損則實際轉回入帳金額為 amt，差額記為投資帳戶虧損）
-                const transferToTargetAmt = profit >= 0 ? principal : amt;
-                let stockTagAssigned = false;
-                if (transferToTargetAmt > 0) {
-                    const transferOutAmt = isDiffCurrency
-                        ? parseFloat((transferToTargetAmt * (targetRate / sourceRate)).toFixed(2))
-                        : transferToTargetAmt;
-                    const transferTx = {
-                        type: 'transfer',
-                        amount: transferOutAmt,
-                        ...(isDiffCurrency ? { toAmount: transferToTargetAmt } : {}),
-                        category: '轉帳',
-                        subCategory: '',
-                        accountId: currentSplitData.sourceAccountId,
-                        toAccountId: txForm.accountId,
-                        date: txForm.date,
-                        bookId: currentBook.id,
-                        exchangeRate: sourceRate,
-                        note: `投資贖回本金${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
-                        ...(stockTradeMeta ? { stockTrade: stockTradeMeta } : {}),
-                        createdAt: new Date(nowTime).toISOString()
-                    };
-                    if (stockTradeMeta) stockTagAssigned = true;
-                    batch.set(fbRef.current.doc(txCol), transferTx);
-                }
-
-                if (profit > 0) {
-                    const profitTx = JSON.parse(JSON.stringify({
-                        ...base,
-                        type: 'income',
-                        amount: profit,
-                        note: `投資贖回獲利${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
-                        ...(stockTradeMeta && !stockTagAssigned ? { stockTrade: stockTradeMeta } : {}),
-                        createdAt: new Date(nowTime + 200).toISOString()
-                    }));
-                    delete profitTx.id;
-                    batch.set(fbRef.current.doc(txCol), profitTx);
-                } else if (profit < 0) {
-                    const lossInSource = isDiffCurrency
-                        ? parseFloat((Math.abs(profit) * (targetRate / sourceRate)).toFixed(2))
-                        : Math.abs(profit);
-                    const lossTx = JSON.parse(JSON.stringify({
-                        ...base,
-                        type: 'expense',
-                        accountId: currentSplitData.sourceAccountId,
-                        amount: lossInSource,
-                        exchangeRate: sourceRate,
-                        note: `投資贖回虧損${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
-                        ...(stockTradeMeta && !stockTagAssigned ? { stockTrade: stockTradeMeta } : {}),
-                        createdAt: new Date(nowTime + 200).toISOString()
-                    }));
-                    delete lossTx.id;
-                    batch.set(fbRef.current.doc(txCol), lossTx);
                 }
 
                 await batch.commit();
@@ -755,7 +645,131 @@ function App() {
                 return;
             }
 
-            // 💡 轉帳連動股票買進／賣出（自動加減股數與市值）
+            // 💡 投資帳戶轉出：統一整合「股票賣出」與「投資贖回（本金／獲利／虧損拆分）」
+            if (txForm.type === 'transfer' && currentRedeemSplit.enabled) {
+                const sourceAcc = accounts.find(a => a.id === txForm.accountId);
+                const targetAcc = accounts.find(a => a.id === txForm.toAccountId);
+                const isSellInvest = sourceAcc && sourceAcc.type === 'invest' && (!targetAcc || targetAcc.type !== 'invest');
+
+                if (isSellInvest && targetAcc) {
+                    const principal = parseFloat(currentRedeemSplit.principalAmount) || 0;
+                    const profitInSource = parseFloat((amt - principal).toFixed(2));
+                    const sourceRate = sourceAcc.currency !== 'TWD' ? (exchangeRates[sourceAcc.currency] || 1) : 1;
+                    const targetRate = targetAcc.currency !== 'TWD' ? (exchangeRates[targetAcc.currency] || 1) : 1;
+                    const isDiffCurrency = sourceAcc.currency !== targetAcc.currency;
+                    const targetTotalAmt = isDiffCurrency
+                        ? (parseFloat(txForm.toAmount) > 0 ? parseFloat(txForm.toAmount) : parseFloat((amt * (sourceRate / targetRate)).toFixed(2)))
+                        : amt;
+                    const fxRatio = amt > 0 ? (targetTotalAmt / amt) : (sourceRate / targetRate);
+
+                    const batch = fbRef.current.writeBatch(dbRef.current);
+                    const nowTime = Date.now();
+
+                    let stockTradeMeta = null;
+                    let autoNoteSuffix = txForm.note;
+                    if (currentStockForm.enabled) {
+                        const sym = String(currentStockForm.symbol || '').trim().toUpperCase();
+                        const sh = parseFloat(currentStockForm.shares) || 0;
+                        if (sym && sh > 0) {
+                            const { holdings: updatedHoldings, marketValue: updatedMarketValue } = applyStockTradeToHoldings(sourceAcc.holdings || [], {
+                                action: 'sell',
+                                symbol: sym,
+                                shares: sh,
+                                totalAmount: amt,
+                                costAmount: principal
+                            });
+                            batch.update(fbRef.current.doc(userRef, 'accounts', sourceAcc.id), {
+                                holdings: updatedHoldings,
+                                marketValue: updatedMarketValue
+                            });
+                            stockTradeMeta = {
+                                action: 'sell',
+                                symbol: sym,
+                                shares: sh,
+                                totalAmount: amt,
+                                costAmount: principal,
+                                investAccountId: sourceAcc.id
+                            };
+                            if (!autoNoteSuffix) autoNoteSuffix = `${sym} (${safeNum(sh)}股)`;
+                        }
+                    }
+
+                    // 本金轉回入帳帳戶（若虧損則實際轉回金額為 amt，差額記為投資帳戶虧損）
+                    const transferPrincipalInSource = profitInSource >= 0 ? principal : amt;
+                    const transferToTargetAmt = isDiffCurrency
+                        ? (profitInSource >= 0 ? parseFloat((transferPrincipalInSource * fxRatio).toFixed(2)) : targetTotalAmt)
+                        : transferPrincipalInSource;
+
+                    let stockTagAssigned = false;
+                    if (transferPrincipalInSource > 0) {
+                        const transferTx = {
+                            type: 'transfer',
+                            amount: transferPrincipalInSource,
+                            ...(isDiffCurrency ? { toAmount: transferToTargetAmt } : {}),
+                            category: '轉帳',
+                            subCategory: '',
+                            accountId: sourceAcc.id,
+                            toAccountId: targetAcc.id,
+                            date: txForm.date,
+                            bookId: 'main',
+                            exchangeRate: sourceRate,
+                            note: `投資贖回本金${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
+                            ...(stockTradeMeta ? { stockTrade: stockTradeMeta } : {}),
+                            createdAt: new Date(nowTime).toISOString()
+                        };
+                        if (stockTradeMeta) stockTagAssigned = true;
+                        batch.set(fbRef.current.doc(txCol), transferTx);
+                    }
+
+                    if (profitInSource > 0) {
+                        const incCats = categories.income || [];
+                        const resolvedIncomeCat = incCats.some(c => c.name === currentRedeemSplit.profitCategory)
+                            ? currentRedeemSplit.profitCategory
+                            : (incCats.find(c => c.name === '投資')?.name || incCats[0]?.name || '投資');
+                        const profitInTarget = isDiffCurrency
+                            ? parseFloat(Math.max(0, targetTotalAmt - (transferPrincipalInSource > 0 ? transferToTargetAmt : 0)).toFixed(2))
+                            : profitInSource;
+                        const profitTx = {
+                            type: 'income',
+                            amount: profitInTarget,
+                            category: resolvedIncomeCat,
+                            subCategory: '',
+                            accountId: targetAcc.id,
+                            date: txForm.date,
+                            bookId: 'main',
+                            exchangeRate: targetRate,
+                            note: `投資贖回獲利${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
+                            ...(stockTradeMeta && !stockTagAssigned ? { stockTrade: stockTradeMeta } : {}),
+                            createdAt: new Date(nowTime + 200).toISOString()
+                        };
+                        batch.set(fbRef.current.doc(txCol), profitTx);
+                    } else if (profitInSource < 0) {
+                        const expCats = categories.expense || [];
+                        const resolvedExpenseCat = expCats.some(c => c.name === currentRedeemSplit.lossCategory)
+                            ? currentRedeemSplit.lossCategory
+                            : (expCats.find(c => c.name === '投資')?.name || expCats[0]?.name || '投資');
+                        const lossTx = {
+                            type: 'expense',
+                            amount: Math.abs(profitInSource),
+                            category: resolvedExpenseCat,
+                            subCategory: '',
+                            accountId: sourceAcc.id,
+                            date: txForm.date,
+                            bookId: 'main',
+                            exchangeRate: sourceRate,
+                            note: `投資贖回虧損${autoNoteSuffix ? ': ' + autoNoteSuffix : ''}`,
+                            ...(stockTradeMeta && !stockTagAssigned ? { stockTrade: stockTradeMeta } : {}),
+                            createdAt: new Date(nowTime + 200).toISOString()
+                        };
+                        batch.set(fbRef.current.doc(txCol), lossTx);
+                    }
+
+                    await batch.commit();
+                    return;
+                }
+            }
+
+            // 💡 轉帳連動股票買進／賣出（不拆損益，自動加減股數與市值）
             if (txForm.type === 'transfer' && currentStockForm.enabled) {
                 const sourceAcc = accounts.find(a => a.id === txForm.accountId);
                 const targetAcc = accounts.find(a => a.id === txForm.toAccountId);
@@ -814,7 +828,7 @@ function App() {
             // 💡 抵扣處理
             if (currentIsOffset && currentOffsetTargetId) {
                 await saveData('transactions', { ...base, accountId: OFFSET_ACCOUNT_ID, note: `抵扣: ${txForm.note}` }); 
-                await saveData('transactions', { type: 'repayment', amount: amt, accountId: OFFSET_ACCOUNT_ID, relatedTxId: currentOffsetTargetId, date: txForm.date, bookId: currentBook.id, note: `抵扣支出 (${finalCategory})`, createdAt: new Date().toISOString() }); 
+                await saveData('transactions', { type: 'repayment', amount: amt, accountId: OFFSET_ACCOUNT_ID, relatedTxId: currentOffsetTargetId, date: txForm.date, bookId: 'main', note: `抵扣支出 (${finalCategory})`, createdAt: new Date().toISOString() }); 
                 return;
             }
 
@@ -861,6 +875,103 @@ function App() {
         await fbRef.current.deleteDoc(fbRef.current.doc(userRef, col, id));
     };
 
+    // 刪除交易統一入口：若屬於多分期群組，改彈出分期選擇視窗（只刪此期／刪後續／刪整組）
+    const requestDeleteTx = async (tx) => {
+        if (!tx) return;
+        const related = findRelatedInstallmentTxs(tx, transactions);
+        if (related.length > 1) {
+            const targetIdx = related.findIndex(t => t.id === tx.id);
+            const thisAndFuture = targetIdx > -1 ? related.slice(targetIdx) : related.filter(t => String(t.date || '') >= String(tx.date || ''));
+            setInstallmentDeleteTarget({ tx, thisAndFuture, allInGroup: related });
+            return;
+        }
+        if (window.confirm('確定要刪除這筆交易嗎？')) {
+            await deleteData('transactions', tx.id);
+        }
+    };
+
+    const handleConfirmInstallmentDelete = async (txList) => {
+        if (!txList || txList.length === 0) {
+            setInstallmentDeleteTarget(null);
+            return;
+        }
+        try {
+            const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+            const BATCH_LIMIT = 450;
+            for (let i = 0; i < txList.length; i += BATCH_LIMIT) {
+                const batch = fbRef.current.writeBatch(dbRef.current);
+                txList.slice(i, i + BATCH_LIMIT).forEach(t => {
+                    batch.delete(fbRef.current.doc(userRef, 'transactions', t.id));
+                });
+                await batch.commit();
+            }
+        } catch (err) {
+            console.error('批次刪除分期失敗:', err);
+            alert('刪除分期失敗，請稍後再試');
+        } finally {
+            setInstallmentDeleteTarget(null);
+        }
+    };
+
+    // 近期常用代墊對象清單（去重、依最近交易排序，最多取 10 位）
+    const recentDebtors = useMemo(() => {
+        const seen = new Set();
+        const list = [];
+        for (const t of transactions) {
+            if (t.type !== 'advance') continue;
+            const name = String(t.debtor || '').trim();
+            if (name && !seen.has(name)) {
+                seen.add(name);
+                list.push(name);
+                if (list.length >= 10) break;
+            }
+        }
+        return list;
+    }, [transactions]);
+
+    const handlePickRecentDebtor = (name) => {
+        setSplitData(prev => {
+            const advances = [...prev.advances];
+            if (advances.some(a => String(a.debtor || '').trim() === name)) return prev;
+            const emptyIdx = advances.findIndex(a => !String(a.debtor || '').trim());
+            if (emptyIdx > -1) {
+                advances[emptyIdx] = { ...advances[emptyIdx], debtor: name };
+            } else {
+                advances.push({ debtor: name, amount: '' });
+            }
+            return { ...prev, advances };
+        });
+    };
+
+    // 複製既有交易並帶入今日日期（常用消費快記）
+    const duplicateTx = (tx) => {
+        if (!tx || tx.type === 'repayment') return;
+        const resolvedType = tx.type === 'advance' ? 'expense' : (tx.type || 'expense');
+        const parsedInst = parseInstallmentNote(tx.note);
+        const cleanNote = parsedInst ? parsedInst.baseNote : (tx.note || '');
+        setEditingTx(null);
+        setTxForm({
+            type: resolvedType,
+            amount: tx.amount || '',
+            toAmount: resolvedType === 'transfer' ? (tx.toAmount || '') : '',
+            category: resolvedType === 'transfer' ? '轉帳' : (tx.category || categories[resolvedType]?.[0]?.name || ''),
+            subCategory: resolvedType === 'transfer' ? '' : (tx.subCategory || ''),
+            accountId: tx.accountId || viewingAccount?.id || accounts[0]?.id || '',
+            toAccountId: resolvedType === 'transfer' ? (tx.toAccountId || '') : '',
+            debtor: '',
+            date: getLocalToday(),
+            note: cleanNote,
+            currency: tx.currency || 'TWD'
+        });
+        setIsAdvanceSplit(false);
+        setIsOffset(false);
+        setSplitData({ advances: [{ debtor: '', amount: '' }] });
+        setStockForm({ enabled: false, symbol: '', shares: '' });
+        setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
+        setInstallment({ enabled: false, periods: 3 });
+        setModal('tx');
+    };
+
     const getCategoryIcon = (catName, type) => {
         if(type === 'transfer') return 'arrow-right-left';
         if(type === 'advance') return 'hand-coins';
@@ -878,19 +989,30 @@ function App() {
         return adv ? adv.remaining : 0;
     };
 
-    const handleSettle = async () => {
+    const handleSettle = async (customAmount) => {
         if (!settleTargetTx) return;
+        const remaining = getRemainingDebt(settleTargetTx.id);
+        const repayAmount = parseFloat(customAmount !== undefined ? customAmount : settleTargetTx.amount);
+        if (!Number.isFinite(repayAmount) || repayAmount <= 0) {
+            alert('請輸入大於 0 的收款金額');
+            return;
+        }
+        if (repayAmount > remaining + 0.01) {
+            alert(`收款金額不可超過剩餘待收 ($${safeNum(remaining)})`);
+            return;
+        }
+
         const batch = fbRef.current.writeBatch(dbRef.current);
         const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
-        const repayAmount = parseFloat(settleTargetTx.amount); 
+        const isFullSettle = (remaining - repayAmount) < 1;
 
         batch.set(fbRef.current.doc(fbRef.current.collection(userRef, 'transactions')), {
             type: 'repayment', amount: repayAmount, category: '還款', accountId: settleToAccount || accounts[0]?.id,
-            relatedTxId: settleTargetTx.id, bookId: currentBook.id, date: settleDate,
-            note: `收回代墊: ${settleTargetTx.debtor}`, createdAt: new Date().toISOString()
+            relatedTxId: settleTargetTx.id, bookId: 'main', date: settleDate,
+            note: `${isFullSettle ? '收回代墊' : '部分收回代墊'}: ${settleTargetTx.debtor}`, createdAt: new Date().toISOString()
         });
 
-        if (Math.abs(getRemainingDebt(settleTargetTx.id) - repayAmount) < 1) {
+        if (isFullSettle) {
             batch.update(fbRef.current.doc(userRef, 'transactions', settleTargetTx.id), { isSettled: true });
         }
         await batch.commit();
@@ -957,7 +1079,7 @@ function App() {
         analysisData, groupedTransactions, trendData, accountDetailData, assetTrendData
     } = useLedgerStats({
         transactions, accounts, exchangeRates,
-        currentBook, currentLedgerMonth,
+        currentLedgerMonth,
         monthlyBudget, retirement,
         homeFilter, analysisMode, analysisType, categories,
         viewingAccount, accountDetailMonth,
@@ -1043,36 +1165,75 @@ function App() {
         setRecForm({ name:'', type:'expense', amount:'', frequency:'monthly', month:1, day:1, accountId:'', toAccountId:'', category:'', subCategory:'', startDate: getLocalToday(), endDate:'' });
     };
     
-    const handleAddSubCategory = (mainCat, sub) => {
-        if (!sub) return;
-        const newCats = { ...categories };
-        const catIndex = newCats[editingCategoryType].findIndex(c => c.name === mainCat);
-        if (catIndex > -1) {
-            const targetCat = { ...newCats[editingCategoryType][catIndex] };
-            if (!targetCat.subs.includes(sub)) {
-                targetCat.subs = [...targetCat.subs, sub]; 
-                newCats[editingCategoryType][catIndex] = targetCat;
-                setCategories(newCats);
-                setEditingCategory(targetCat); 
+    const handleSaveMilestoneDate = async (level, dateStr) => {
+        if (!user || !fbRef.current || !dbRef.current || !dateStr) return;
+        const nextMilestones = { ...milestonesConfig, [String(level)]: dateStr };
+        setMilestonesConfig(nextMilestones);
+        await saveData('settings', { milestones: nextMilestones }, 'config');
+    };
+
+    const handleSaveCategoryChanges = async (oldName, newName, newSubs) => {
+        const type = editingCategoryType;
+        const list = [...(categories[type] || [])];
+        const catIndex = list.findIndex(c => c.name === oldName);
+        if (catIndex === -1) {
+            setModal(null);
+            return;
+        }
+
+        const isRenamed = oldName !== newName;
+        if (isRenamed && list.some((c, idx) => idx !== catIndex && c.name === newName)) {
+            alert(`已存在同名類別「${newName}」，請使用其他名稱`);
+            return;
+        }
+
+        const updatedCat = { ...list[catIndex], name: newName, subs: Array.isArray(newSubs) ? newSubs : [] };
+        list[catIndex] = updatedCat;
+        const nextCategories = { ...categories, [type]: list };
+        setCategories(nextCategories);
+        setEditingCategory(updatedCat);
+
+        await saveData('settings', { categories: nextCategories }, 'config');
+
+        // 若主類別有改名，批次同步歷史交易與固定收支規則
+        if (isRenamed && user && fbRef.current && dbRef.current) {
+            try {
+                const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+                const matchingTxs = transactions.filter(t =>
+                    t.category === oldName &&
+                    (t.type === type || (type === 'expense' && t.type === 'advance'))
+                );
+                const matchingRecs = recurring.filter(r =>
+                    r.category === oldName && r.type === type
+                );
+
+                const ops = [
+                    ...matchingTxs.map(t => ({ col: 'transactions', id: t.id })),
+                    ...matchingRecs.map(r => ({ col: 'recurring', id: r.id }))
+                ];
+
+                const BATCH_LIMIT = 450;
+                for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+                    const batch = fbRef.current.writeBatch(dbRef.current);
+                    ops.slice(i, i + BATCH_LIMIT).forEach(op => {
+                        batch.update(fbRef.current.doc(userRef, op.col, op.id), { category: newName });
+                    });
+                    await batch.commit();
+                }
+
+                if (txForm.category === oldName) {
+                    setTxForm(prev => ({ ...prev, category: newName }));
+                }
+                if (ops.length > 0) {
+                    alert(`✅ 已將類別改名為「${newName}」，並同步更新 ${matchingTxs.length} 筆歷史交易${matchingRecs.length > 0 ? `與 ${matchingRecs.length} 筆固定收支` : ''}！`);
+                }
+            } catch (err) {
+                console.error('同步歷史交易類別失敗:', err);
+                alert('類別設定已儲存，但同步部分歷史交易失敗，請稍後再試');
             }
         }
-    };
 
-    const handleDeleteSubCategory = (mainCat, sub) => {
-        const newCats = { ...categories };
-        const catIndex = newCats[editingCategoryType].findIndex(c => c.name === mainCat);
-        if (catIndex > -1) {
-            const targetCat = { ...newCats[editingCategoryType][catIndex] };
-            targetCat.subs = targetCat.subs.filter(s => s !== sub);
-            newCats[editingCategoryType][catIndex] = targetCat;
-            setCategories(newCats);
-            setEditingCategory(targetCat); 
-        }
-    };
-
-    const handleSaveCategoryChanges = async () => {
-        await saveData('settings', { categories: categories }, 'config');
-        setModal(null); 
+        setModal(null);
     };
 
     const handleAccSubmit = async (e) => { 
@@ -1145,14 +1306,19 @@ function App() {
             const val = parseFloat(exchangeRates[c]);
             cleanedRates[c] = (Number.isFinite(val) && val > 0) ? val : (DEFAULT_RATES[c] || 1);
         });
+        const cleanedPrefs = {
+            autoUpdate: ratePrefs?.autoUpdate !== false,
+            locked: Array.from(new Set((ratePrefs?.locked || []).filter(c => CURRENCIES.includes(c) && c !== 'TWD')))
+        };
         setExchangeRates(cleanedRates);
+        setRatePrefs(cleanedPrefs);
         saveData('settings', cleanedRates, 'rates');
+        saveData('settings', { ratePrefs: cleanedPrefs }, 'config');
         setModal(null);
     };
     const updateAdvanceRow = (index, field, value) => { const newAdvances = [...splitData.advances]; newAdvances[index][field] = value; setSplitData({...splitData, advances: newAdvances}); };
     const addAdvanceRow = () => { setSplitData({...splitData, advances: [...splitData.advances, { debtor: '', amount: '' }]}); };
     const removeAdvanceRow = (index) => { if (splitData.advances.length <= 1) return; const newAdvances = splitData.advances.filter((_, i) => i !== index); setSplitData({...splitData, advances: newAdvances}); };
-    const handleRetireSubmit = (e) => { e.preventDefault(); saveData('settings', retireForm, 'retirement'); setModal(null); };
 
     const openTxModal = (type = 'expense', existingTx = null) => {
         if (existingTx) {
@@ -1172,8 +1338,9 @@ function App() {
             });
             setIsAdvanceSplit(false); 
             setIsOffset(false); 
-            setSplitData({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
+            setSplitData({ advances:[{debtor:'',amount:''}] });
             setStockForm({ enabled: false, symbol: '', shares: '' });
+            setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
             setSettlementLegs([
                 { direction: 'in', accountId: '', amount: '' },
                 { direction: 'out', accountId: '', amount: '' }
@@ -1196,8 +1363,9 @@ function App() {
             });
             setIsAdvanceSplit(false); 
             setIsOffset(false); 
-            setSplitData({ advances:[{debtor:'',amount:''}], principalAmount:'', sourceAccountId:'' });
+            setSplitData({ advances:[{debtor:'',amount:''}] });
             setStockForm({ enabled: false, symbol: '', shares: '' });
+            setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
             setSettlementLegs([
                 { direction: 'in', accountId: '', amount: '' },
                 { direction: 'out', accountId: '', amount: '' }
@@ -1209,9 +1377,7 @@ function App() {
     
     const changeMonthStep = (step) => { const [y, m] = currentLedgerMonth.split('-').map(Number); const date = new Date(y, m - 1 + step, 1); setCurrentLedgerMonth(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`); };
     const changeDetailMonthStep = (step) => { const [y, m] = accountDetailMonth.split('-').map(Number); const date = new Date(y, m - 1 + step, 1); setAccountDetailMonth(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`); };
-    const handleEditMainCategoryName = async (newName) => { if (!newName || !editingCategory) return; const newCats = { ...categories }; const catIdx = newCats[editingCategoryType].findIndex(c => c.name === editingCategory.name); if (catIdx > -1) { newCats[editingCategoryType][catIdx].name = newName; setCategories(newCats); setEditingCategory(newCats[editingCategoryType][catIdx]); } };
-    const handleEditMainCategoryIcon = async (newIcon) => { if (!editingCategory) return; const newCats = { ...categories }; const catIdx = newCats[editingCategoryType].findIndex(c => c.name === editingCategory.name); if (catIdx > -1) { newCats[editingCategoryType][catIdx].icon = newIcon; setCategories(newCats); setEditingCategory(newCats[editingCategoryType][catIdx]); } }; 
-    const openAccModalCorrect = (acc = null) => { if (acc) { setEditTarget(acc); setAccForm({ name: acc.name, type: acc.type, currency: acc.currency || 'TWD', initialBalance: acc.initialBalance || '', includeInTotal: acc.includeInTotal !== false, isArchived: acc.isArchived || false, closingDay: acc.closingDay || '27', paymentDueDay: acc.paymentDueDay || '15', autoPaymentAccount: acc.autoPaymentAccount || '', holidayAdjustment: acc.holidayAdjustment || 'defer', autoPayment: acc.autoPayment || false }); } else { setEditTarget(null); setAccForm({ name: '', type: 'cash', currency: 'TWD', initialBalance: '', includeInTotal: true, isArchived: false, closingDay: '27', paymentDueDay: '15', autoPaymentAccount: '', holidayAdjustment: 'defer', autoPayment: false }); } setModal('acc'); };        
+    const openAccModalCorrect = (acc = null) => { if (acc) { setEditTarget(acc); setAccForm({ name: acc.name, type: acc.type, currency: acc.currency || 'TWD', initialBalance: acc.initialBalance || '', includeInTotal: acc.includeInTotal !== false, isArchived: acc.isArchived || false, closingDay: acc.closingDay || '27', paymentDueDay: acc.paymentDueDay || '15', autoPaymentAccount: acc.autoPaymentAccount || '' }); } else { setEditTarget(null); setAccForm({ name: '', type: 'cash', currency: 'TWD', initialBalance: '', includeInTotal: true, isArchived: false, closingDay: '27', paymentDueDay: '15', autoPaymentAccount: '' }); } setModal('acc'); };        
     
     const handleExport = () => {
         if (!window.XLSX) return alert("報表模組載入中，請稍後再試！");
@@ -1219,30 +1385,13 @@ function App() {
         const currentYear = new Date().getFullYear().toString();
         const exportYear = window.prompt("請輸入要匯出的年份 (例如: 2024)\n若要匯出「全部紀錄」，請清空輸入框並按確定：", currentYear);
         if (exportYear === null) return;
-        const filteredTransactions = exportYear.trim() !== "" ? transactions.filter(t => String(t.date).startsWith(exportYear.trim())) : transactions;
-        if (filteredTransactions.length === 0) return alert(`找不到 ${exportYear} 年的交易紀錄`);
-
-        const data = filteredTransactions.map(t => {
-            const acc = accounts.find(a => a.id === t.accountId);
-            const toAcc = t.toAccountId ? accounts.find(a => a.id === t.toAccountId) : null;
-            let typeName = '支出';
-            if (t.type === 'income') typeName = '收入';
-            else if (t.type === 'transfer') typeName = '轉帳';
-            else if (t.type === 'advance') typeName = '代墊';
-            else if (t.type === 'repayment') typeName = '還款';
-
-            return {
-                '日期': t.date, '類型': typeName, '金額': parseFloat(t.amount), '主類別': t.category, '子類別': t.subCategory || '',
-                '帳戶': acc ? acc.name : '未知', '轉入帳戶': toAcc ? toAcc.name : '', '轉入金額': t.toAmount || '',
-                '備註': t.note || '', '代墊對象': t.debtor || ''
-            };
-        });
-
-        const wb = window.XLSX.utils.book_new(); const ws = window.XLSX.utils.json_to_sheet(data);
-        ws['!cols'] = [{wch: 12}, {wch: 6}, {wch: 10}, {wch: 10}, {wch: 10}, {wch: 15}, {wch: 15}, {wch: 10}, {wch: 20}, {wch: 10}];
-        window.XLSX.utils.book_append_sheet(wb, ws, "交易紀錄");
-        window.XLSX.writeFile(wb, `雲端帳本_${exportYear.trim() !== "" ? `${exportYear}年` : '全部'}_${getLocalToday()}.xlsx`);
-    }; 
+        try {
+            const { exportedCount } = exportTransactionsToExcel({ transactions, accounts, exportYear });
+            if (exportedCount === 0) alert(`找不到 ${exportYear} 年的交易紀錄`);
+        } catch (err) {
+            alert(err?.message || '匯出失敗');
+        }
+    };
 
     const handleImportClick = () => { if (fileInputRef.current) fileInputRef.current.click(); };
     const handleImportFile = async (e) => {
@@ -1252,68 +1401,19 @@ function App() {
         const reader = new FileReader();
         reader.onload = async (evt) => {
             try {
-                const bstr = evt.target.result; const wb = window.XLSX.read(bstr, { type: 'binary' });
-                const wsName = wb.SheetNames.includes("交易紀錄") ? "交易紀錄" : wb.SheetNames[0];
-                const jsonData = window.XLSX.utils.sheet_to_json(wb.Sheets[wsName], { raw: false });
-                if (!jsonData || jsonData.length === 0) { alert("檔案內容為空"); setIsImporting(false); return; }
-
-                const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
-                const txCol = fbRef.current.collection(userRef, 'transactions');
-                const normalize = (str) => String(str || '').replace(/\s+/g, '').toLowerCase();
-                const rowsToImport = [];
-                const baseTime = Date.now();
-
-                jsonData.forEach((row, idx) => {
-                    let rawDate = row['日期']; let date = ''; if (!rawDate) return; 
-                    if (typeof rawDate === 'number') {
-                        const excelDate = new Date(Math.round((rawDate - 25569) * 86400 * 1000));
-                        date = `${excelDate.getFullYear()}-${String(excelDate.getMonth() + 1).padStart(2, '0')}-${String(excelDate.getDate()).padStart(2, '0')}`;
-                    } else {
-                        try { let d = new Date(rawDate); if (isNaN(d.getTime())) d = new Date(); date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; } catch (e) { return; }
-                    }
-                    const amount = parseFloat(row['金額']);
-                    const parsedToAmount = parseFloat(row['轉入金額']);
-                    const category = row['主類別'] || '未分類'; const subCategory = row['子類別'] || ''; const note = row['備註'] || '';
-                    if (!date || isNaN(amount)) return;
-
-                    let type = 'expense';
-                    if (row['類型'] === '收入') type = 'income'; else if (row['類型'] === '轉帳') type = 'transfer'; else if (row['類型'] === '代墊') type = 'advance'; else if (row['類型'] === '還款') type = 'repayment';
-                    
-                    const acc = accounts.find(a => normalize(a.name) === normalize(String(row['帳戶'] || '')));
-                    const accountId = acc ? acc.id : (accounts[0]?.id || ''); 
-                    const appliedRate = (acc && acc.currency !== 'TWD') ? (exchangeRates[acc.currency] || 1) : 1;
-                    let toAccountId = '';
-                    if (type === 'transfer' && row['轉入帳戶']) {
-                        const toAcc = accounts.find(a => normalize(a.name) === normalize(String(row['轉入帳戶'] || '')));
-                        if (toAcc) toAccountId = toAcc.id;
-                    }
-                    const txDoc = {
-                        date,
-                        amount,
-                        type,
-                        category,
-                        subCategory,
-                        accountId,
-                        bookId: currentBook.id,
-                        exchangeRate: appliedRate,
-                        note: note + (acc ? '' : ' (匯入:未知帳戶)'),
-                        debtor: row['代墊對象'] || '',
-                        createdAt: new Date(baseTime + idx).toISOString()
-                    };
-                    if (type === 'transfer') {
-                        txDoc.toAccountId = toAccountId;
-                        if (Number.isFinite(parsedToAmount)) txDoc.toAmount = parsedToAmount;
-                    }
-                    if (type === 'advance') {
-                        txDoc.isSettled = false;
-                    }
-                    rowsToImport.push(txDoc);
+                const rowsToImport = parseImportedExcelRows({
+                    binaryStr: evt.target.result,
+                    accounts,
+                    exchangeRates
                 });
 
                 if (rowsToImport.length === 0) {
-                    alert("找不到可匯入的有效交易資料，請確認欄位名稱（日期、金額等）");
+                    alert("找不到可匯入的有效交易資料，請確認檔案內容與欄位名稱（日期、金額等）");
                     return;
                 }
+
+                const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+                const txCol = fbRef.current.collection(userRef, 'transactions');
 
                 // Firestore 單次 writeBatch 上限為 500 筆，以每批 450 筆分段寫入
                 const BATCH_LIMIT = 450;
@@ -1383,118 +1483,44 @@ function App() {
     return (
         <div className="min-h-screen pb-24 max-w-xl mx-auto bg-stone-50 relative">
             {viewingAccount ? (
-                <div className="animate-in slide-in-from-right">
-                    <header className="sticky top-0 z-20 bg-white border-b border-stone-100 px-6 py-4 flex justify-between items-center shadow-sm">
-                        <button onClick={()=>{setViewingAccount(null); setIsReconcileMode(false);}} className="p-2 bg-stone-100 rounded-lg hover:bg-stone-200"><Icon name="arrow-left" className="text-stone-600"/></button>
-                        <h1 className="font-bold text-lg text-stone-800">{viewingAccount.name} <span className="text-xs text-stone-400 opacity-75">{viewingAccount.currency}</span></h1>
-                        <button
-                            onClick={togglePrivacyMode}
-                            title={isPrivacyMode ? '顯示金額' : '隱藏金額 (隱私模式)'}
-                            className={`p-2 rounded-lg transition-colors ${isPrivacyMode ? 'bg-stone-800 text-white' : 'bg-stone-100 text-stone-500 hover:bg-stone-200'}`}
-                        >
-                            <Icon name={isPrivacyMode ? 'eye-off' : 'eye'} size={18}/>
-                        </button>
-                    </header>
-                    
-                    <div className="p-4 space-y-4">
-                        <div className="flex flex-col bg-white rounded-xl p-2 shadow-sm border border-stone-200">
-                            <div className="flex items-center justify-between w-full">
-                                <button onClick={()=>changeDetailMonthStep(-1)} className="p-2 hover:bg-stone-50 rounded-lg text-stone-400"><Icon name="chevron-left"/></button>
-                                <div className="text-center">
-                                    <div className="font-bold text-stone-800 text-lg">{accountDetailMonth.replace('-','年 ')}月</div>
-                                    {accountDetailData && accountDetailData.cycleRange && (
-                                        <div className="text-[10px] text-stone-400 font-bold bg-stone-100 px-2 py-0.5 rounded-full mt-1">
-                                            帳單週期: {accountDetailData.cycleRange}
-                                        </div>
-                                    )}
-                                </div>
-                                <button onClick={()=>changeDetailMonthStep(1)} className="p-2 hover:bg-stone-50 rounded-lg text-stone-400"><Icon name="chevron-right"/></button>
-                            </div>
-                        </div>
-                        
-                        <div className="bg-stone-800 rounded-xl p-6 text-white shadow-lg">
-                            <div className="flex justify-between items-start mb-4">
-                                <div>
-                                    <p className="text-xs text-stone-400 mb-1">當前餘額（截至今日）</p>
-                                    <h2 className="text-3xl font-black tabular-nums">${maskAmt(accountDetailData && accountDetailData.currentBalance, isPrivacyMode)}</h2>
-                                </div>
-                                
-                                {viewingAccount.type === 'credit' && (
-                                    <button
-                                        onClick={() => {
-                                            const defaultBank = accounts.find(a => a.name.includes('永豐') && !a.isArchived) 
-                                                                || accounts.find(a => a.type === 'bank' && !a.isArchived)
-                                                                || accounts.find(a => a.type === 'cash' && !a.isArchived);
-                                            const billed = accountDetailData?.creditSummary?.billedUnpaid || 0;
-                                            const fallbackAmt = Math.max(0, -(accountDetailData?.currentBalance || 0));
-                                            const billAmount = billed > 0 ? billed : fallbackAmt;
-                                            setTxForm({
-                                                type: 'transfer', amount: billAmount, accountId: defaultBank ? defaultBank.id : '', toAccountId: viewingAccount.id, 
-                                                category: '轉帳', subCategory: '', date: getLocalToday(), note: `信用卡繳款 (${accountDetailMonth})`, bookId: currentBook.id
-                                            });
-                                            setModal('tx');
-                                        }}
-                                        className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold px-3 py-2 rounded-lg transition-colors flex items-center gap-1.5 border border-white/20"
-                                    >
-                                        <Icon name="check-circle" size={16} className="text-emerald-400" /> 一鍵繳款
-                                    </button>
-                                )}
-                            </div>
-
-                            {viewingAccount.type === 'credit' && accountDetailData?.creditSummary && (
-                                <div className="grid grid-cols-3 gap-2 text-center text-xs mb-3 pb-3 border-b border-white/10">
-                                    <div className="bg-rose-500/20 border border-rose-400/20 p-2 rounded-lg">
-                                        <p className="text-rose-200/80 mb-0.5 text-[10px]">已出帳待繳</p>
-                                        <p className="font-black text-rose-300 tabular-nums">${maskAmt(accountDetailData.creditSummary.billedUnpaid, isPrivacyMode)}</p>
-                                    </div>
-                                    <div className="bg-white/10 p-2 rounded-lg">
-                                        <p className="text-stone-400 mb-0.5 text-[10px]">本期未出帳</p>
-                                        <p className="font-black text-white tabular-nums">${maskAmt(accountDetailData.creditSummary.unbilledCurrent, isPrivacyMode)}</p>
-                                    </div>
-                                    <div className="bg-amber-500/15 border border-amber-400/20 p-2 rounded-lg">
-                                        <p className="text-amber-200/80 mb-0.5 text-[10px]">未到期分期</p>
-                                        <p className="font-black text-amber-300 tabular-nums">${maskAmt(accountDetailData.creditSummary.futureInstallments, isPrivacyMode)}</p>
-                                    </div>
-                                </div>
-                            )}
-                            
-                            <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">收入</p><p className="font-bold text-emerald-400">+${maskAmt(accountDetailData && accountDetailData.stats.mIncome, isPrivacyMode)}</p></div>
-                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">支出</p><p className="font-bold text-rose-400">-${maskAmt(accountDetailData && accountDetailData.stats.mExpense, isPrivacyMode)}</p></div>
-                                <div className="bg-white/10 p-2 rounded"><p className="text-stone-400 mb-1">轉帳</p><p className={`font-bold ${accountDetailData && accountDetailData.stats.mTrans >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{!isPrivacyMode && accountDetailData && accountDetailData.stats.mTrans > 0 ? '+' : ''}{maskAmt(accountDetailData && accountDetailData.stats.mTrans, isPrivacyMode)}</p></div>
-                            </div>
-                            
-                            <div className="mt-4 pt-4 border-t border-white/10 flex justify-between items-center">
-                                <div className="text-xs text-white/60 flex items-center gap-1">
-                                    <Icon name="calendar-check" size={14}/> 最後對帳: {viewingAccount.lastReconciledDate || '尚未對帳'}
-                                </div>
-                                {isReconcileMode ? (
-                                    <div className="flex gap-2">
-                                        <button onClick={() => setIsReconcileMode(false)} className="bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors">取消</button>
-                                        <button onClick={finishReconcile} className="bg-emerald-500 hover:bg-emerald-600 px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors"><Icon name="check" size={14}/>完成對帳</button>
-                                    </div>
-                                ) : (
-                                    <button onClick={() => setIsReconcileMode(true)} className="bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors"><Icon name="check-square" size={14}/>開啟對帳</button>
-                                )}
-                            </div>
-                        </div>
-                        
-                        <TransactionList 
-                            accountDetailData={accountDetailData}
-                            isReconcileMode={isReconcileMode}
-                            openTxModal={openTxModal}
-                            toggleReconcile={toggleReconcile}
-                            getCategoryIcon={getCategoryIcon}
-                            handleReorder={handleReorder}
-                            deleteData={deleteData}
-                            isPrivacyMode={isPrivacyMode}
-                        />
-                        <button onClick={() => openTxModal('expense')} className="fixed bottom-8 right-6 bg-rose-500 text-white p-4 rounded-full shadow-xl z-30 transition-transform active:scale-95 border-4 border-stone-50"><Icon name="plus" size={32} /></button>
-                    </div>
-                </div>
+                <AccountDetailPage
+                    viewingAccount={viewingAccount}
+                    setViewingAccount={setViewingAccount}
+                    accountDetailMonth={accountDetailMonth}
+                    changeDetailMonthStep={changeDetailMonthStep}
+                    accountDetailData={accountDetailData}
+                    accounts={accounts}
+                    isReconcileMode={isReconcileMode}
+                    setIsReconcileMode={setIsReconcileMode}
+                    finishReconcile={finishReconcile}
+                    toggleReconcile={toggleReconcile}
+                    isPrivacyMode={isPrivacyMode}
+                    togglePrivacyMode={togglePrivacyMode}
+                    openTxModal={openTxModal}
+                    getCategoryIcon={getCategoryIcon}
+                    handleReorder={handleReorder}
+                    requestDeleteTx={requestDeleteTx}
+                    onQuickPayCreditCard={({ amount, accountId, toAccountId, date, note }) => {
+                        setEditingTx(null);
+                        setTxForm({
+                            type: 'transfer',
+                            amount,
+                            accountId,
+                            toAccountId,
+                            category: '轉帳',
+                            subCategory: '',
+                            date,
+                            note,
+                            bookId: 'main'
+                        });
+                        setStockForm({ enabled: false, symbol: '', shares: '' });
+                        setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
+                        setModal('tx');
+                    }}
+                />
             ) : (
                 <React.Fragment>
-                    <Header currentBook={currentBook} setIsBookSelectOpen={()=>setModal('bookSelect')} user={user} handleGoogleLogin={handleGoogleLogin} isPrivacyMode={isPrivacyMode} togglePrivacyMode={togglePrivacyMode} />
+                    <Header user={user} handleGoogleLogin={handleGoogleLogin} isPrivacyMode={isPrivacyMode} togglePrivacyMode={togglePrivacyMode} />
                     
                     <main className="p-4 space-y-6">
                         {activeTab === 'home' && (
@@ -1504,16 +1530,17 @@ function App() {
                                 homeFilter={homeFilter}
                                 setHomeFilter={setHomeFilter}
                                 transactions={transactions}
-                                currentBook={currentBook}
                                 accounts={accounts}
                                 exchangeRates={exchangeRates}
                                 stats={stats}
-                                monthlyBudget={monthlyBudget}
+                                homeInsight={homeInsight}
                                 groupedTransactions={groupedTransactions}
                                 openTxModal={openTxModal}
-                                deleteData={deleteData}
+                                onDuplicateTx={duplicateTx}
+                                requestDeleteTx={requestDeleteTx}
                                 getCategoryIcon={getCategoryIcon}
                                 handleUndoRepayment={handleUndoRepayment}
+                                setModal={setModal}
                                 isPrivacyMode={isPrivacyMode}
                             />
                         )}
@@ -1521,9 +1548,10 @@ function App() {
                         {activeTab === 'assets' && (
                             <AssetsTab
                                 stats={stats} retireProgress={retireProgress} retirementInsight={retirementInsight} 
-                                retirement={retirement} recurring={recurring} accounts={accounts} exchangeRates={exchangeRates} 
-                                transactions={transactions} trendData={trendData} analysisData={analysisData}
-                                setEditTarget={setEditTarget} setAccForm={setAccForm} setModal={setModal} 
+                                recurring={recurring} accounts={accounts} exchangeRates={exchangeRates} 
+                                trendData={trendData} analysisData={analysisData}
+                                assetSnapshots={assetSnapshots} milestonesConfig={milestonesConfig} handleSaveMilestoneDate={handleSaveMilestoneDate}
+                                setEditTarget={setEditTarget} setModal={setModal} 
                                 setViewingAccount={setViewingAccount} setAccountDetailMonth={setAccountDetailMonth} 
                                 currentLedgerMonth={currentLedgerMonth} dragItem={dragItem} dragOverItem={dragOverItem} 
                                 handleSort={handleSort} handleMoveAccount={handleMoveAccount} openAccModalCorrect={openAccModalCorrect} deleteData={deleteData}
@@ -1599,11 +1627,13 @@ function App() {
                     categories={categories} accounts={accounts} exchangeRates={exchangeRates} stats={stats}
                     isOffset={isOffset} setIsOffset={setIsOffset} offsetTargetId={offsetTargetId} setOffsetTargetId={setOffsetTargetId}
                     installment={installment} setInstallment={setInstallment}
-                    isAdvanceSplit={isAdvanceSplit} setIsAdvanceSplit={setIsAdvanceSplit} splitData={splitData} setSplitData={setSplitData}
+                    isAdvanceSplit={isAdvanceSplit} setIsAdvanceSplit={setIsAdvanceSplit} splitData={splitData}
+                    recentDebtors={recentDebtors} onPickRecentDebtor={handlePickRecentDebtor}
                     stockForm={stockForm} setStockForm={setStockForm}
+                    redeemSplit={redeemSplit} setRedeemSplit={setRedeemSplit}
                     settlementLegs={settlementLegs} setSettlementLegs={setSettlementLegs}
                     updateAdvanceRow={updateAdvanceRow} removeAdvanceRow={removeAdvanceRow} addAdvanceRow={addAdvanceRow}
-                    handleTxSave={handleTxSave}
+                    handleTxSave={handleTxSave} onDuplicateTx={duplicateTx}
                     setModal={setModal} setEditingCategory={setEditingCategory} setEditingCategoryType={setEditingCategoryType}
                 />
             )}
@@ -1613,6 +1643,7 @@ function App() {
                     editTarget={editTarget}
                     accForm={accForm}
                     setAccForm={setAccForm}
+                    accounts={accounts}
                     handleAccSubmit={handleAccSubmit}
                     setModal={setModal}
                 />
@@ -1629,28 +1660,6 @@ function App() {
                     handleRecurringSave={handleRecurringSave}
                     deleteData={deleteData}
                 />
-            )}
-            
-            {modal === 'bookSelect' && (
-                <div className="fixed inset-0 z-[200] bg-black/50 flex items-end justify-center p-4">
-                    <div className="bg-white w-full max-w-sm p-6 rounded-t-2xl">
-                        <h3 className="font-bold text-xl mb-4 text-stone-800">切換帳本</h3>
-                        <button onClick={()=>setModal('addBook')} className="w-full py-3 bg-stone-100 rounded-xl font-bold mb-2 text-stone-600">+ 新增帳本</button>
-                        {books.map(b=><button key={b.id} onClick={()=>{setCurrentBook(b);setModal(null)}} className={`w-full py-3 text-left border-b font-bold ${currentBook.id===b.id?'text-rose-500':'text-stone-600'}`}>{b.name}</button>)}
-                        <button onClick={()=>setModal(null)} className="w-full py-3 mt-4 text-stone-400">取消</button>
-                    </div>
-                </div>
-            )}
-            
-            {modal === 'addBook' && (
-                <div className="fixed inset-0 z-[210] bg-black/50 flex items-center justify-center p-4">
-                    <div className="bg-white w-full max-w-sm p-6 rounded-2xl">
-                        <h3 className="font-bold text-xl mb-4 text-stone-800">新增旅遊帳本</h3>
-                        <input className="w-full p-3 bg-stone-50 rounded-lg mb-4 border border-stone-200" placeholder="名稱" id="newBookName"/>
-                        <button onClick={()=>{saveData('books', {name: document.getElementById('newBookName').value, currency:'TWD'});setModal(null);}} className="w-full bg-rose-500 text-white py-3 rounded-xl font-bold shadow-lg">建立</button>
-                        <button onClick={()=>setModal(null)} className="w-full mt-2 text-stone-400">取消</button>
-                    </div>
-                </div>
             )}
             
             {modal === 'budget' && (
@@ -1675,14 +1684,19 @@ function App() {
             
             {modal === 'editCat' && editingCategory && (
                 <CategoryEditModal 
-                    editingCategory={editingCategory} handleEditMainCategoryName={handleEditMainCategoryName} 
-                    handleEditMainCategoryIcon={handleEditMainCategoryIcon} handleDeleteSubCategory={handleDeleteSubCategory} 
-                    handleAddSubCategory={handleAddSubCategory} handleDeleteCategory={handleDeleteCategory}
-                    handleSaveCategoryChanges={handleSaveCategoryChanges} setModal={setModal}
+                    key={`${editingCategoryType}-${editingCategory.name}`}
+                    editingCategory={editingCategory}
+                    handleDeleteCategory={handleDeleteCategory}
+                    handleSaveCategoryChanges={handleSaveCategoryChanges}
+                    setModal={setModal}
                 />
             )}
             {modal === 'rate' && (
-                <ExchangeRateModal exchangeRates={exchangeRates} setExchangeRates={setExchangeRates} setModal={setModal} handleRatesSubmit={handleRatesSubmit} />
+                <ExchangeRateModal
+                    exchangeRates={exchangeRates} setExchangeRates={setExchangeRates}
+                    ratePrefs={ratePrefs} setRatePrefs={setRatePrefs}
+                    setModal={setModal} handleRatesSubmit={handleRatesSubmit}
+                />
             )}
 
             {modal === 'market' && (
@@ -1705,9 +1719,18 @@ function App() {
 
             {modal === 'settle' && (
                 <SettleModal 
+                    key={settleTargetTx?.id || 'settle'}
                     settleTargetTx={settleTargetTx} settleDate={settleDate} setSettleDate={setSettleDate} 
                     settleToAccount={settleToAccount} setSettleToAccount={setSettleToAccount} 
                     accounts={accounts} handleSettle={handleSettle} setModal={setModal} 
+                />
+            )}
+
+            {installmentDeleteTarget && (
+                <InstallmentDeleteModal
+                    deleteTarget={installmentDeleteTarget}
+                    onConfirm={handleConfirmInstallmentDelete}
+                    onClose={() => setInstallmentDeleteTarget(null)}
                 />
             )}
 
