@@ -149,9 +149,20 @@ function App() {
                     }
 
                     if (cfg) {
-                        const app = window.FirebaseSDK.initializeApp(cfg);
+                        const existingApps = window.FirebaseSDK.getApps ? window.FirebaseSDK.getApps() : [];
+                        const app = existingApps.length > 0 ? window.FirebaseSDK.getApp() : window.FirebaseSDK.initializeApp(cfg);
                         fbRef.current = window.FirebaseSDK;
-                        authRef.current = window.FirebaseSDK.getAuth(app);
+                        try {
+                            authRef.current = window.FirebaseSDK.initializeAuth(app, {
+                                persistence: [
+                                    window.FirebaseSDK.indexedDBLocalPersistence,
+                                    window.FirebaseSDK.browserLocalPersistence
+                                ],
+                                popupRedirectResolver: window.FirebaseSDK.browserPopupRedirectResolver
+                            });
+                        } catch {
+                            authRef.current = window.FirebaseSDK.getAuth(app);
+                        }
                         try {
                             const db = window.FirebaseSDK.initializeFirestore(app, {
                                 localCache: window.FirebaseSDK.persistentLocalCache({
@@ -193,31 +204,64 @@ function App() {
     }, [loading, needConfig]);
 
     useEffect(() => {
-        if (!sdkReady) return;
-        let unsubAuth;
-        
-        fbRef.current.setPersistence(authRef.current, fbRef.current.browserLocalPersistence)
-            .then(() => {
-                unsubAuth = fbRef.current.onAuthStateChanged(authRef.current, async (u) => {
+        if (!sdkReady || !authRef.current) return;
+        let isCancelled = false;
+        let unsubAuth = null;
+
+        const setupAuth = async () => {
+            try {
+                // 等待 Firebase 先從 IndexedDB / localStorage 完整還原既有的 Google 登入狀態
+                if (typeof authRef.current.authStateReady === 'function') {
+                    await authRef.current.authStateReady();
+                }
+                if (isCancelled) return;
+
+                if (authRef.current.currentUser) {
+                    setError(null);
+                    setUser(authRef.current.currentUser);
+                } else {
+                    try {
+                        await fbRef.current.signInAnonymously(authRef.current);
+                    } catch (e) {
+                        if (!isCancelled) {
+                            setError({ title: "登入失敗", message: e?.message || "請檢查網域授權" });
+                            setLoading(false);
+                        }
+                    }
+                }
+
+                unsubAuth = fbRef.current.onAuthStateChanged(authRef.current, (u) => {
+                    if (isCancelled) return;
                     if (u) {
                         setError(null);
                         setUser(u);
                     }
-                    else {
-                        try { await fbRef.current.signInAnonymously(authRef.current); }
-                        catch (e) { setError({ title:"登入失敗", message: e?.message || "請檢查網域授權" }); setLoading(false); }
-                    }
                 });
-            })
-            .catch(console.error);
+            } catch (err) {
+                console.error('Auth 初始化失敗:', err);
+                if (!isCancelled) {
+                    setError({ title: "登入初始化失敗", message: err?.message || "請重新整理網頁" });
+                    setLoading(false);
+                }
+            }
+        };
 
-        return () => { if (unsubAuth) unsubAuth(); };
+        setupAuth();
+        return () => {
+            isCancelled = true;
+            if (unsubAuth) unsubAuth();
+        };
     }, [sdkReady]);
 
     const handleGoogleLogin = async () => { 
         try {
             setError(null);
-            await fbRef.current.signInWithPopup(authRef.current, new fbRef.current.GoogleAuthProvider());
+            const provider = new fbRef.current.GoogleAuthProvider();
+            await fbRef.current.signInWithPopup(
+                authRef.current,
+                provider,
+                fbRef.current.browserPopupRedirectResolver
+            );
         } 
         catch(e) { setError({title:"登入錯誤", message:e.message}); } 
     };
