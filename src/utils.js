@@ -245,6 +245,166 @@ export const fetchLatestStockQuotes = async (symbols = [], accountCurrency = 'TW
     return { quotes, failed, source: 'FinMind 公開收盤報價' };
 };
 
+// 依出生年月（YYYY-MM）或靜態年齡解析目前精確年齡
+export const resolveCurrentAge = (retirement = {}) => {
+    const birth = String(retirement?.birthYearMonth || '').trim();
+    if (/^\d{4}-\d{2}$/.test(birth)) {
+        const [by, bm] = birth.split('-').map(Number);
+        const now = new Date();
+        const age = (now.getFullYear() - by) + ((now.getMonth() + 1) - bm) / 12;
+        if (Number.isFinite(age) && age >= 0 && age <= 120) {
+            return parseFloat(age.toFixed(1));
+        }
+    }
+    const fallback = parseFloat(retirement?.currentAge);
+    return Number.isFinite(fallback) && fallback >= 0 ? fallback : 30;
+};
+
+// 雙桶月複利模擬：投資資產以 expectedReturn 成長、現金類資產以 cashReturn 成長，每月存投優先投入投資資產
+export const simulateYearsToTarget = ({
+    totalAsset = 0,
+    investAsset = 0,
+    monthlyContribution = 0,
+    target = 0,
+    expectedReturn = 6,
+    cashReturn = 1.5,
+    maxMonths = 1200
+}) => {
+    if (target <= 0 || totalAsset >= target) return { status: 'achieved', years: 0, months: 0 };
+
+    const invRateM = Math.max(0, expectedReturn) / 100 / 12;
+    const cashRateM = Math.max(0, cashReturn) / 100 / 12;
+    let invBal = Math.max(0, investAsset);
+    let cashBal = totalAsset - invBal; // 可能為正現金或負債
+
+    const firstGain = (invBal * invRateM) + (cashBal > 0 ? cashBal * cashRateM : 0) + monthlyContribution;
+    if (firstGain <= 0) {
+        return { status: 'negative', years: null, months: null };
+    }
+
+    let months = 0;
+    while ((invBal + cashBal) < target && months < maxMonths) {
+        invBal = invBal * (1 + invRateM);
+        if (cashBal > 0) cashBal = cashBal * (1 + cashRateM);
+        if (monthlyContribution >= 0) {
+            invBal += monthlyContribution;
+        } else {
+            cashBal += monthlyContribution;
+            if (cashBal < 0 && invBal > 0) {
+                const draw = Math.min(invBal, Math.abs(cashBal));
+                invBal -= draw;
+                cashBal += draw;
+            }
+        }
+        months++;
+    }
+
+    if ((invBal + cashBal) < target) {
+        return { status: 'over_100', years: 100, months: maxMonths };
+    }
+    return { status: 'ok', years: parseFloat((months / 12).toFixed(1)), months };
+};
+
+// 統一計算退休計畫全套核心指標（供 useLedgerStats 與 RetireModal 即時 What-If 試算共用）
+export const calculateRetirementPlan = ({
+    retirement = {},
+    totalAsset = 0,
+    investAsset = 0,
+    liquidAssets = 0,
+    avgMonthlySavings = 0,
+    actualAvgMonthlyExpense = 0
+}) => {
+    const r = retirement || {};
+    const resolvedAge = resolveCurrentAge(r);
+    const retireAge = parseFloat(r.retireAge) || 60;
+    const monthlyExpense = Math.max(0, parseFloat(r.monthlyExpense) || 30000);
+    const otherMonthlyIncome = Math.max(0, parseFloat(r.otherMonthlyIncome) || 0);
+    const inflation = (r.inflation !== undefined && r.inflation !== '') ? Math.max(0, parseFloat(r.inflation)) : 2;
+    const expectedReturn = (r.expectedReturn !== undefined && r.expectedReturn !== '') ? Math.max(0, parseFloat(r.expectedReturn)) : 6;
+    const cashReturn = (r.cashReturn !== undefined && r.cashReturn !== '') ? Math.max(0, parseFloat(r.cashReturn)) : 1.5;
+    const swr = (r.safeWithdrawalRate !== undefined && r.safeWithdrawalRate !== '') ? Math.max(1, Math.min(10, parseFloat(r.safeWithdrawalRate))) : 4;
+
+    const years = Math.max(0, parseFloat((retireAge - resolvedAge).toFixed(1)));
+    const netMonthlyNeedToday = Math.max(0, monthlyExpense - otherMonthlyIncome);
+    const futureMonthlyNeed = netMonthlyNeedToday * Math.pow(1 + inflation / 100, years);
+    const target = futureMonthlyNeed * 12 * (100 / swr);
+    const pct = target > 0 ? Math.min(100, Math.max(0, (totalAsset / target) * 100)) : 100;
+
+    const safeTotal = Math.max(0, totalAsset);
+    const safeInvest = Math.min(safeTotal, Math.max(0, investAsset));
+    const investRatio = safeTotal > 0 ? (safeInvest / safeTotal) : 0;
+    const effectiveReturn = safeTotal > 0
+        ? parseFloat((investRatio * expectedReturn + (1 - investRatio) * cashReturn).toFixed(2))
+        : expectedReturn;
+
+    // 海岸自由 Coast FIRE 門檻（現在起不再存錢，以目前加權預期報酬複利滾到退休年齡可達標所需的資產）
+    const coastRate = effectiveReturn > 0 ? effectiveReturn : expectedReturn;
+    const coastFireTarget = years > 0 ? target / Math.pow(1 + coastRate / 100, years) : target;
+    const coastFirePct = coastFireTarget > 0 ? Math.min(100, Math.max(0, (totalAsset / coastFireTarget) * 100)) : 100;
+    const isCoastAchieved = target > 0 && totalAsset >= coastFireTarget;
+
+    // 目前資產按 SWR 可產生的每月被動現金流 & 覆蓋實際日常開銷比例
+    const currentMonthlyPassive = safeTotal * (swr / 100) / 12;
+    const expenseBaseline = actualAvgMonthlyExpense > 0 ? actualAvgMonthlyExpense : monthlyExpense;
+    const passiveCoveragePct = expenseBaseline > 0 ? (currentMonthlyPassive / expenseBaseline) * 100 : 0;
+
+    // 緊急預備金可撐月數（流動資產 / 實際月均日常花費）
+    const emergencyMonths = expenseBaseline > 0 ? parseFloat((Math.max(0, liquidAssets) / expenseBaseline).toFixed(1)) : null;
+    const recommendedEmergencyFund = expenseBaseline * 6;
+    const excessCash = Math.max(0, liquidAssets - expenseBaseline * 12);
+
+    // 雙桶複利達標年數 + What-If（每月多存 $5,000 可提早幾年）
+    const sim = simulateYearsToTarget({
+        totalAsset,
+        investAsset: safeInvest,
+        monthlyContribution: avgMonthlySavings,
+        target,
+        expectedReturn,
+        cashReturn
+    });
+    const simPlus5k = simulateYearsToTarget({
+        totalAsset,
+        investAsset: safeInvest,
+        monthlyContribution: Math.max(0, avgMonthlySavings) + 5000,
+        target,
+        expectedReturn,
+        cashReturn
+    });
+
+    const yearsSavedWith5k = (sim.status === 'ok' && simPlus5k.status === 'ok')
+        ? parseFloat(Math.max(0, sim.years - simPlus5k.years).toFixed(1))
+        : null;
+
+    return {
+        resolvedAge,
+        retireAge,
+        years,
+        monthlyExpense,
+        otherMonthlyIncome,
+        netMonthlyNeedToday,
+        inflation,
+        expectedReturn,
+        cashReturn,
+        effectiveReturn,
+        investRatio,
+        swr,
+        target,
+        pct,
+        coastFireTarget,
+        coastFirePct,
+        isCoastAchieved,
+        currentMonthlyPassive,
+        passiveCoveragePct,
+        expenseBaseline,
+        emergencyMonths,
+        recommendedEmergencyFund,
+        excessCash,
+        sim,
+        estRetireAge: sim.years !== null ? parseFloat((resolvedAge + sim.years).toFixed(1)) : null,
+        yearsSavedWith5k
+    };
+};
+
 // 正規化持股資料（向下相容舊版僅有 { symbol, qty, price(總市值) } 的格式）
 export const normalizeHolding = (h = {}) => {
     const symbol = String(h.symbol || '').trim().toUpperCase();

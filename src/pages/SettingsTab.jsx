@@ -18,7 +18,7 @@ export const SettingsTab = ({
     const safeBudget = monthlyBudget ? parseFloat(monthlyBudget) : 0;
     const safeRetireAge = (retirement && retirement.retireAge) ? retirement.retireAge : 60;
     const safeRetireExpense = (retirement && retirement.monthlyExpense) ? parseFloat(retirement.monthlyExpense) : 30000;
-    const safeInflation = (retirement && retirement.inflation !== undefined && retirement.inflation !== '') ? parseFloat(retirement.inflation) : 2;
+    const safeSwr = (retirement && retirement.safeWithdrawalRate !== undefined && retirement.safeWithdrawalRate !== '') ? parseFloat(retirement.safeWithdrawalRate) : 4;
     const safeReturn = (retirement && retirement.expectedReturn !== undefined && retirement.expectedReturn !== '') ? parseFloat(retirement.expectedReturn) : 6;
     const fmt = (val) => maskAmt(val, isPrivacyMode);
 
@@ -31,8 +31,8 @@ export const SettingsTab = ({
                 <Icon name="chevron-right" className="text-stone-300"/>
             </button>
             
-            <button onClick={()=>{setRetireForm({ currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2, expectedReturn:6, ...(retirement || {}) }); setModal('retire')}} className="w-full bg-white p-4 rounded-xl shadow-sm border border-stone-100 text-left font-bold flex justify-between items-center text-stone-700">
-                <div>退休計畫 <span className="text-xs text-stone-400 font-normal block">{safeRetireAge}歲退休 / 月花費${fmt(safeRetireExpense)} / 通膨{safeInflation}% / 報酬{safeReturn}%</span></div>
+            <button onClick={()=>{setRetireForm({ birthYearMonth:'', currentAge:30, retireAge:60, monthlyExpense:30000, otherMonthlyIncome:0, inflation:2, expectedReturn:6, cashReturn:1.5, safeWithdrawalRate:4, ...(retirement || {}) }); setModal('retire')}} className="w-full bg-white p-4 rounded-xl shadow-sm border border-stone-100 text-left font-bold flex justify-between items-center text-stone-700">
+                <div>退休計畫與試算 <span className="text-xs text-stone-400 font-normal block">{safeRetireAge}歲退休 / 月花費${fmt(safeRetireExpense)} / SWR {safeSwr}% / 投資{safeReturn}%</span></div>
                 <Icon name="chevron-right" className="text-stone-300"/>
             </button>
             

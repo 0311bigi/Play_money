@@ -37,7 +37,7 @@ function App() {
     const [accounts, setAccounts] = useState([]);
     const [categories, setCategories] = useState(DEFAULT_CATS);
     const [recurring, setRecurring] = useState([]);
-    const [retirement, setRetirement] = useState({ currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2, expectedReturn:6 });
+    const [retirement, setRetirement] = useState({ birthYearMonth:'', currentAge:30, retireAge:60, monthlyExpense:30000, otherMonthlyIncome:0, inflation:2, expectedReturn:6, cashReturn:1.5, safeWithdrawalRate:4 });
     const [exchangeRates, setExchangeRates] = useState(DEFAULT_RATES);
     const [ratePrefs, setRatePrefs] = useState({ autoUpdate: true, locked: [] });
     const [configLoaded, setConfigLoaded] = useState(false);
@@ -1076,7 +1076,7 @@ function App() {
     };
     
     const {
-        stats, retireProgress, retirementInsight, homeInsight,
+        stats, spendingProfile, retireProgress, retirementInsight, homeInsight,
         analysisData, groupedTransactions, trendData, accountDetailData, assetTrendData
     } = useLedgerStats({
         transactions, accounts, exchangeRates,
@@ -1623,6 +1623,15 @@ function App() {
                                 trendData={trendData} analysisData={analysisData}
                                 assetSnapshots={assetSnapshots} milestonesConfig={milestonesConfig} handleSaveMilestoneDate={handleSaveMilestoneDate}
                                 handleRefreshAllStockPrices={handleRefreshAllStockPrices} isRefreshingStocks={isRefreshingStocks}
+                                onOpenRetireModal={() => {
+                                    setRetireForm({
+                                        birthYearMonth: '', currentAge: 30, retireAge: 60,
+                                        monthlyExpense: 30000, otherMonthlyIncome: 0,
+                                        inflation: 2, expectedReturn: 6, cashReturn: 1.5, safeWithdrawalRate: 4,
+                                        ...(retirement || {})
+                                    });
+                                    setModal('retire');
+                                }}
                                 setEditTarget={setEditTarget} setModal={setModal} 
                                 setViewingAccount={setViewingAccount} setAccountDetailMonth={setAccountDetailMonth} 
                                 currentLedgerMonth={currentLedgerMonth} dragItem={dragItem} dragOverItem={dragOverItem} 
@@ -1743,7 +1752,11 @@ function App() {
                 />
             )}            
             {modal === 'retire' && (
-                <RetireModal retireForm={retireForm} setRetireForm={setRetireForm} saveData={saveData} setModal={setModal} />
+                <RetireModal
+                    retireForm={retireForm} setRetireForm={setRetireForm}
+                    stats={stats} spendingProfile={spendingProfile}
+                    saveData={saveData} setModal={setModal}
+                />
             )}                    
             
             {modal === 'cat' && (

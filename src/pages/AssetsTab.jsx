@@ -9,6 +9,7 @@ export const AssetsTab = ({
     accounts, exchangeRates, trendData, analysisData,
     assetSnapshots = {}, milestonesConfig = {}, handleSaveMilestoneDate,
     handleRefreshAllStockPrices, isRefreshingStocks = false,
+    onOpenRetireModal,
     setEditTarget, setModal, setViewingAccount, setAccountDetailMonth, currentLedgerMonth,
     dragItem, dragOverItem, handleSort, handleMoveAccount, openAccModalCorrect, deleteData,
     setHoldingForm, setNewMarketValue, showArchived, setShowArchived,
@@ -130,27 +131,107 @@ export const AssetsTab = ({
                 </button>
             </div>
             
-            <div className="bg-stone-800 rounded-xl p-5 text-white shadow-lg">
-                <div className="flex justify-between mb-2">
-                    <span className="text-xs text-stone-400">FIRE 進度</span>
-                    <span className="font-bold">{retireProgress.pct.toFixed(1)}%</span>
+            <div className="bg-stone-800 rounded-2xl p-5 text-white shadow-lg space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold text-stone-300">FIRE 退休進度</span>
+                        {retireProgress.isCoastAchieved && retireProgress.pct < 100 && (
+                            <span className="text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-400/30 px-2 py-0.5 rounded-full">
+                                🏖️ 已達 Coast FIRE
+                            </span>
+                        )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <span className="font-black text-base tabular-nums">{retireProgress.pct.toFixed(1)}%</span>
+                        {onOpenRetireModal && (
+                            <button
+                                type="button"
+                                onClick={onOpenRetireModal}
+                                className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-stone-300 transition-colors"
+                                title="調整退休計畫與試算"
+                            >
+                                <Icon name="sliders-horizontal" size={14}/>
+                            </button>
+                        )}
+                    </div>
                 </div>
-                <div className="h-2 bg-stone-700 rounded-full overflow-hidden mb-2">
-                    <div className="h-full bg-gradient-to-r from-yellow-400 to-rose-500" style={{width:`${Math.min(100, retireProgress.pct)}%`}}></div>
-                </div>
-                <p className="text-xs text-stone-400 flex justify-between">
-                    <span>目標 ${isPrivacyMode ? '****' : `${safeNum(Math.round(retireProgress.target/10000))} 萬`}</span>
-                    <span>剩 {retireProgress.years} 年</span>
-                </p>
-                <div className={`mt-3 p-2.5 rounded-lg bg-white/10 text-xs flex items-start gap-2 ${retirementInsight.color}`}>
-                    <Icon name={retirementInsight.icon} size={14} className="mt-0.5 shrink-0"/>
+
+                {/* FIRE 進度條 + Coast FIRE 門檻刻度 */}
+                {(() => {
+                    const coastMarkPct = retireProgress.target > 0
+                        ? Math.min(98, Math.max(2, (retireProgress.coastFireTarget / retireProgress.target) * 100))
+                        : null;
+                    return (
+                        <div className="relative pt-0.5">
+                            <div className="h-2.5 bg-stone-700 rounded-full overflow-hidden">
+                                <div className="h-full bg-gradient-to-r from-yellow-400 to-rose-500 transition-all duration-500" style={{ width: `${Math.min(100, retireProgress.pct)}%` }}></div>
+                            </div>
+                            {coastMarkPct && !retireProgress.isCoastAchieved && coastMarkPct < 96 && (
+                                <div
+                                    className="absolute top-0 bottom-0 w-0.5 bg-sky-300/90 rounded-full pointer-events-none"
+                                    style={{ left: `${coastMarkPct}%` }}
+                                    title={`Coast FIRE 門檻：$${safeNum(Math.round(retireProgress.coastFireTarget / 10000))} 萬`}
+                                />
+                            )}
+                        </div>
+                    );
+                })()}
+
+                <div className="text-xs text-stone-400 flex justify-between items-center tabular-nums">
                     <span>
+                        目標 ${isPrivacyMode ? '****' : `${safeNum(Math.round(retireProgress.target / 10000))} 萬`}
+                        <span className="text-[10px] opacity-75 ml-1">(SWR {retireProgress.swr}%)</span>
+                    </span>
+                    <span>剩 {retireProgress.years} 年（{retireProgress.retireAge} 歲）</span>
+                </div>
+
+                {/* 三大自由核心指標：每月被動流 / Coast FIRE / 緊急預備金 */}
+                <div className="grid grid-cols-3 gap-2 pt-1 text-center tabular-nums">
+                    <div className="bg-white/10 rounded-xl p-2">
+                        <p className="text-[10px] text-stone-400 font-bold">每月被動流</p>
+                        <p className="text-xs font-black text-emerald-300 mt-0.5">${fmt(Math.round(retireProgress.currentMonthlyPassive))}</p>
+                        <p className="text-[9px] text-stone-300/80 mt-0.5">
+                            覆蓋開銷 {Math.round(retireProgress.passiveCoveragePct)}%
+                        </p>
+                    </div>
+                    <div className="bg-white/10 rounded-xl p-2">
+                        <p className="text-[10px] text-stone-400 font-bold">Coast FIRE</p>
+                        <p className={`text-xs font-black mt-0.5 ${retireProgress.isCoastAchieved ? 'text-sky-300' : 'text-white'}`}>
+                            {retireProgress.isCoastAchieved ? '已達標 ✓' : `${retireProgress.coastFirePct.toFixed(0)}%`}
+                        </p>
+                        <p className="text-[9px] text-stone-300/80 mt-0.5">
+                            門檻 ${isPrivacyMode ? '****' : `${safeNum(Math.round(retireProgress.coastFireTarget / 10000))}萬`}
+                        </p>
+                    </div>
+                    <div className="bg-white/10 rounded-xl p-2">
+                        <p className="text-[10px] text-stone-400 font-bold">緊急預備金</p>
+                        <p className={`text-xs font-black mt-0.5 ${
+                            retireProgress.emergencyMonths === null ? 'text-stone-300'
+                                : retireProgress.emergencyMonths < 3 ? 'text-rose-300'
+                                    : retireProgress.emergencyMonths < 6 ? 'text-amber-300'
+                                        : 'text-emerald-300'
+                        }`}>
+                            {retireProgress.emergencyMonths !== null ? `${retireProgress.emergencyMonths} 個月` : '--'}
+                        </p>
+                        <p className="text-[9px] text-stone-300/80 mt-0.5">
+                            {retireProgress.emergencyMonths === null ? '待累積消費'
+                                : retireProgress.emergencyMonths < 3 ? '建議補至6月'
+                                    : retireProgress.emergencyMonths < 6 ? '安全墊累積中'
+                                        : retireProgress.emergencyMonths > 12 ? '超額可投資' : '健康充裕'}
+                        </p>
+                    </div>
+                </div>
+
+                {/* 雙桶複利達標推估 */}
+                <div className={`p-2.5 rounded-xl bg-white/10 text-xs flex items-start gap-2 ${retirementInsight.color}`}>
+                    <Icon name={retirementInsight.icon} size={14} className="mt-0.5 shrink-0"/>
+                    <span className="leading-relaxed">
                         {retirementInsight.status === 'achieved' && '🎉 恭喜！總資產已達成設定的 FIRE 目標！'}
-                        {retirementInsight.status === 'ahead' && `🚀 近 ${retirementInsight.sampleMonthsCount || 6} 月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}（年化 ${retirementInsight.expectedReturn}% 複利），約 ${retirementInsight.estYears} 年達標（超前原定 ${retirementInsight.targetYears} 年）`}
-                        {retirementInsight.status === 'behind' && `🎯 近 ${retirementInsight.sampleMonthsCount || 6} 月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}（年化 ${retirementInsight.expectedReturn}% 複利），約需 ${retirementInsight.estYears} 年達標（原定 ${retirementInsight.targetYears} 年）`}
-                        {retirementInsight.status === 'over_100' && `🎯 以近月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))} 與年化 ${retirementInsight.expectedReturn}% 複利推估，達標仍需超過 100 年，建議檢視儲蓄率或退休目標`}
+                        {retirementInsight.status === 'ahead' && `🚀 近 ${retirementInsight.sampleMonthsCount || 6} 月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}（加權年化 ${retirementInsight.effectiveReturn}%），預估 ${retirementInsight.estRetireAge} 歲達標（約 ${retirementInsight.estYears} 年，超前原定進度）`}
+                        {retirementInsight.status === 'behind' && `🎯 近 ${retirementInsight.sampleMonthsCount || 6} 月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}（加權年化 ${retirementInsight.effectiveReturn}%），預估 ${retirementInsight.estRetireAge} 歲達標（約需 ${retirementInsight.estYears} 年）`}
+                        {retirementInsight.status === 'over_100' && `🎯 以近月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))} 與加權年化 ${retirementInsight.effectiveReturn}% 推估，達標仍需超過 100 年，建議檢視儲蓄率或目標設定`}
                         {retirementInsight.status === 'negative' && `📉 近期完整月份平均淨存為負（-$${fmt(Math.round(Math.abs(retirementInsight.avgMonthlySavings)))}/月），建議至分析頁檢視支出結構`}
-                        {retirementInsight.status === 'no_data' && '💡 持續記帳累積收支紀錄後，將自動依複利推估 FIRE 達標年限'}
+                        {retirementInsight.status === 'no_data' && '💡 持續記帳累積收支紀錄後，將自動依投資與現金複利推估 FIRE 達標年齡'}
                     </span>
                 </div>
             </div>
