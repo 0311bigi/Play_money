@@ -20,7 +20,7 @@ import { AnalysisTab } from './pages/AnalysisTab';
 import { AssetsTab } from './pages/AssetsTab';
 import { HomeTab } from './pages/HomeTab';
 import { AccountDetailPage } from './pages/AccountDetailPage';
-import { getLocalToday, getLocalMonth, addMonths, safeNum, fetchLiveExchangeRates, normalizeHoldings, applyStockTradeToHoldings, revertStockTradeFromHoldings, decomposeSettlementLegs, evaluateAmountExpression, parseInstallmentNote, findRelatedInstallmentTxs } from './utils';
+import { getLocalToday, getLocalMonth, addMonths, safeNum, fetchLiveExchangeRates, fetchLatestStockQuotes, normalizeHoldings, calcHoldingsMarketValue, applyStockTradeToHoldings, revertStockTradeFromHoldings, decomposeSettlementLegs, evaluateAmountExpression, parseInstallmentNote, findRelatedInstallmentTxs } from './utils';
 import { exportTransactionsToExcel, parseImportedExcelRows } from './utils/excelIO';
 
 function App() {
@@ -37,7 +37,7 @@ function App() {
     const [accounts, setAccounts] = useState([]);
     const [categories, setCategories] = useState(DEFAULT_CATS);
     const [recurring, setRecurring] = useState([]);
-    const [retirement, setRetirement] = useState({ currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2 });
+    const [retirement, setRetirement] = useState({ currentAge:30, retireAge:60, monthlyExpense:30000, inflation:2, expectedReturn:6 });
     const [exchangeRates, setExchangeRates] = useState(DEFAULT_RATES);
     const [ratePrefs, setRatePrefs] = useState({ autoUpdate: true, locked: [] });
     const [configLoaded, setConfigLoaded] = useState(false);
@@ -90,6 +90,7 @@ function App() {
     const [accountDetailMonth, setAccountDetailMonth] = useState(getLocalMonth());
     const [isReconcileMode, setIsReconcileMode] = useState(false);
     const [isImporting, setIsImporting] = useState(false);
+    const [isRefreshingStocks, setIsRefreshingStocks] = useState(false);
     const [isPrivacyMode, setIsPrivacyMode] = useState(() => localStorage.getItem('my_ledger_privacy_mode') === 'true');
 
     const togglePrivacyMode = () => {
@@ -1296,6 +1297,76 @@ function App() {
         setModal(null); 
     };
 
+    // 一鍵同步全部活躍投資帳戶的持股最新收盤價（直連 FinMind 公開報價）
+    const handleRefreshAllStockPrices = async () => {
+        if (!user || isRefreshingStocks) return;
+        const investAccs = accounts.filter(
+            a => a.type === 'invest' && !a.isArchived && Array.isArray(a.holdings) && a.holdings.some(h => String(h.symbol || '').trim() !== '')
+        );
+        if (investAccs.length === 0) {
+            alert('目前沒有已填寫股票代號的投資帳戶');
+            return;
+        }
+
+        setIsRefreshingStocks(true);
+        try {
+            const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+            const batch = fbRef.current.writeBatch(dbRef.current);
+            let totalUpdatedHoldings = 0;
+            let updatedAccCount = 0;
+            let latestDate = '';
+            const allFailed = new Set();
+
+            for (const acc of investAccs) {
+                const normList = normalizeHoldings(acc.holdings || []);
+                const symbols = normList.map(h => h.symbol).filter(Boolean);
+                if (symbols.length === 0) continue;
+
+                const { quotes, failed } = await fetchLatestStockQuotes(symbols, acc.currency || 'TWD', exchangeRates);
+                failed.forEach(s => allFailed.add(s));
+
+                let accChanged = false;
+                const nextHoldings = normList.map(h => {
+                    const q = quotes[h.symbol];
+                    if (!q) return h;
+                    accChanged = true;
+                    totalUpdatedHoldings++;
+                    if (q.date && q.date > latestDate) latestDate = q.date;
+                    return {
+                        ...h,
+                        unitPrice: q.price,
+                        price: h.qty > 0 ? parseFloat((h.qty * q.price).toFixed(2)) : h.price
+                    };
+                });
+
+                if (accChanged) {
+                    const nextMarketValue = calcHoldingsMarketValue(nextHoldings);
+                    batch.update(fbRef.current.doc(userRef, 'accounts', acc.id), {
+                        holdings: nextHoldings,
+                        marketValue: nextMarketValue
+                    });
+                    updatedAccCount++;
+                }
+            }
+
+            if (updatedAccCount > 0) {
+                await batch.commit();
+                const failedList = Array.from(allFailed);
+                alert(
+                    `✅ 已同步 ${updatedAccCount} 個投資帳戶、共 ${totalUpdatedHoldings} 檔持股最新收盤價！\n基準日：${latestDate || getLocalToday()}（來源：FinMind）` +
+                    (failedList.length > 0 ? `\n⚠️ 未匹配代號：${failedList.join('、')}` : '')
+                );
+            } else {
+                alert('⚠️ 查無對應收盤報價，請確認持倉的股票代號格式（台股如 0050、2330；美股如 VOO、AAPL）。');
+            }
+        } catch (err) {
+            console.error('一鍵更新股價失敗:', err);
+            alert(`❌ 更新股價失敗：${err?.message || '請稍後再試'}`);
+        } finally {
+            setIsRefreshingStocks(false);
+        }
+    };
+
     const handleBudgetSubmit = (val) => { setMonthlyBudget(val); saveData('settings', { budget: parseFloat(val) }, 'config'); };
     const handleAddCategory = () => { if(!newCatForm.name) return; const newCats = {...categories}; newCats[newCatForm.type].push({ name: newCatForm.name, icon: newCatForm.icon, subs: [] }); setCategories(newCats); saveData('settings', {categories: newCats}, 'config'); };
     const handleDeleteCategory = (catName) => { const newCats = {...categories}; newCats[editingCategoryType] = newCats[editingCategoryType].filter(c => c.name !== catName); setCategories(newCats); saveData('settings', {categories: newCats}, 'config'); };
@@ -1551,6 +1622,7 @@ function App() {
                                 recurring={recurring} accounts={accounts} exchangeRates={exchangeRates} 
                                 trendData={trendData} analysisData={analysisData}
                                 assetSnapshots={assetSnapshots} milestonesConfig={milestonesConfig} handleSaveMilestoneDate={handleSaveMilestoneDate}
+                                handleRefreshAllStockPrices={handleRefreshAllStockPrices} isRefreshingStocks={isRefreshingStocks}
                                 setEditTarget={setEditTarget} setModal={setModal} 
                                 setViewingAccount={setViewingAccount} setAccountDetailMonth={setAccountDetailMonth} 
                                 currentLedgerMonth={currentLedgerMonth} dragItem={dragItem} dragOverItem={dragOverItem} 
@@ -1701,6 +1773,7 @@ function App() {
 
             {modal === 'market' && (
                 <MarketValueModal 
+                    key={editTarget?.id || 'market'}
                     editTarget={editTarget} holdingForm={holdingForm} setHoldingForm={setHoldingForm} 
                     newMarketValue={newMarketValue} setNewMarketValue={setNewMarketValue} 
                     exchangeRates={exchangeRates} handleUpdateMarketValue={handleUpdateMarketValue} setModal={setModal} 

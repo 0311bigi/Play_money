@@ -18,9 +18,13 @@ export const RetireModal = ({
                     <label className="text-xs text-stone-500 font-bold ml-1 mb-1 block">退休後預估月花費 (TWD)</label>
                     <input type="number" className="w-full p-3 bg-stone-50 border border-stone-200 rounded-lg tabular-nums" value={retireForm.monthlyExpense ?? 30000} onChange={e=>setRetireForm({...retireForm, monthlyExpense:e.target.value})}/>
                 </div>
-                <div className="mb-5">
+                <div className="mb-3">
                     <label className="text-xs text-stone-500 font-bold ml-1 mb-1 block">預估年通膨率 (%)</label>
                     <input type="number" step="0.1" min="0" max="15" className="w-full p-3 bg-stone-50 border border-stone-200 rounded-lg tabular-nums" value={retireForm.inflation ?? 2} onChange={e=>setRetireForm({...retireForm, inflation:e.target.value})}/>
+                </div>
+                <div className="mb-5">
+                    <label className="text-xs text-stone-500 font-bold ml-1 mb-1 block">預期投資年化報酬率 (%)（用於複利推估達標年數）</label>
+                    <input type="number" step="0.5" min="0" max="20" className="w-full p-3 bg-stone-50 border border-stone-200 rounded-lg tabular-nums" value={retireForm.expectedReturn ?? 6} onChange={e=>setRetireForm({...retireForm, expectedReturn:e.target.value})}/>
                 </div>
                 <button
                     onClick={()=>{
@@ -28,7 +32,8 @@ export const RetireModal = ({
                             currentAge: parseFloat(retireForm.currentAge) || 30,
                             retireAge: parseFloat(retireForm.retireAge) || 60,
                             monthlyExpense: parseFloat(retireForm.monthlyExpense) || 30000,
-                            inflation: retireForm.inflation === '' || retireForm.inflation === undefined ? 2 : parseFloat(retireForm.inflation)
+                            inflation: retireForm.inflation === '' || retireForm.inflation === undefined ? 2 : parseFloat(retireForm.inflation),
+                            expectedReturn: retireForm.expectedReturn === '' || retireForm.expectedReturn === undefined ? 6 : parseFloat(retireForm.expectedReturn)
                         }, 'retirement');
                         setModal(null);
                     }}

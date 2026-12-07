@@ -125,6 +125,126 @@ export const fetchLiveExchangeRates = async () => {
     throw lastError || new Error('無法取得即時匯率');
 };
 
+// 解析股票代號所屬市場與查詢參數（支援台股上市/上櫃/ETF 與美股/美股ETF）
+const resolveFinMindStockQuery = (rawSymbol, accountCurrency = 'TWD') => {
+    const cleaned = String(rawSymbol || '').trim().toUpperCase();
+    if (!cleaned) return null;
+
+    // 明確帶 .TW / .TWO 後綴 -> 台股
+    if (/\.TWO?$/.test(cleaned)) {
+        return {
+            raw: cleaned,
+            dataId: cleaned.replace(/\.TWO?$/, ''),
+            dataset: 'TaiwanStockPrice',
+            market: 'TW',
+            quoteCurrency: 'TWD'
+        };
+    }
+
+    // 常見台股/ETF代號格式：4~6 位數字，尾碼可含 1 位英文字母（如 0050, 2330, 00679B, 2881A）
+    if (/^\d{4,6}[A-Z]?$/.test(cleaned)) {
+        return {
+            raw: cleaned,
+            dataId: cleaned,
+            dataset: 'TaiwanStockPrice',
+            market: 'TW',
+            quoteCurrency: 'TWD'
+        };
+    }
+
+    // 其餘視為美股 / 美股 ETF（如 VOO, VT, QQQ, AAPL, BRK.B -> BRK-B）
+    const usId = cleaned.replace(/\./g, '-');
+    return {
+        raw: cleaned,
+        dataId: usId,
+        dataset: accountCurrency === 'TWD' && /^\d/.test(cleaned) ? 'TaiwanStockPrice' : 'USStockPrice',
+        market: accountCurrency === 'TWD' && /^\d/.test(cleaned) ? 'TW' : 'US',
+        quoteCurrency: accountCurrency === 'TWD' && /^\d/.test(cleaned) ? 'TWD' : 'USD'
+    };
+};
+
+// 抓取單一標的最近 21 天內的最新收盤價（直接連線 FinMind 公開 API，原生支援 HTTPS + CORS，免第三方代理與金鑰）
+const fetchSingleFinMindQuote = async (query, startDateStr) => {
+    const url = `https://api.finmindtrade.com/api/v4/data?dataset=${encodeURIComponent(query.dataset)}&data_id=${encodeURIComponent(query.dataId)}&start_date=${encodeURIComponent(startDateStr)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const rows = Array.isArray(json?.data) ? json.data : [];
+        if (rows.length === 0) return null;
+        const last = rows[rows.length - 1];
+        const closeVal = parseFloat(last.close ?? last.Close);
+        if (!Number.isFinite(closeVal) || closeVal <= 0) return null;
+        return {
+            price: closeVal,
+            date: String(last.date || getLocalToday()),
+            market: query.market,
+            quoteCurrency: query.quoteCurrency
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+};
+
+// 批次抓取多檔股票最新收盤價（免費、無須金鑰、直連 FinMind 官方公開 API）
+// 回傳：{ quotes: { [SYMBOL]: { price, rawPrice, date, market, quoteCurrency, converted } }, failed: string[], source: string }
+export const fetchLatestStockQuotes = async (symbols = [], accountCurrency = 'TWD', exchangeRates = {}) => {
+    const uniqueSymbols = Array.from(
+        new Set((symbols || []).map(s => String(s || '').trim().toUpperCase()).filter(Boolean))
+    );
+    if (uniqueSymbols.length === 0) {
+        return { quotes: {}, failed: [], source: 'FinMind 公開收盤報價' };
+    }
+
+    const startObj = new Date();
+    startObj.setDate(startObj.getDate() - 21);
+    const startDateStr = `${startObj.getFullYear()}-${String(startObj.getMonth() + 1).padStart(2, '0')}-${String(startObj.getDate()).padStart(2, '0')}`;
+
+    const quotes = {};
+    const failed = [];
+
+    const rateOf = (cur) => (cur === 'TWD' ? 1 : (parseFloat(exchangeRates?.[cur]) || 1));
+
+    await Promise.all(uniqueSymbols.map(async (sym) => {
+        const q = resolveFinMindStockQuery(sym, accountCurrency);
+        if (!q) {
+            failed.push(sym);
+            return;
+        }
+        try {
+            const result = await fetchSingleFinMindQuote(q, startDateStr);
+            if (!result) {
+                failed.push(sym);
+                return;
+            }
+            let finalPrice = result.price;
+            let converted = false;
+            if (accountCurrency && result.quoteCurrency !== accountCurrency) {
+                const ratio = rateOf(result.quoteCurrency) / rateOf(accountCurrency);
+                if (Number.isFinite(ratio) && ratio > 0) {
+                    finalPrice = result.price * ratio;
+                    converted = true;
+                }
+            }
+            const decimals = finalPrice < 10 ? 4 : 2;
+            quotes[sym] = {
+                price: parseFloat(finalPrice.toFixed(decimals)),
+                rawPrice: result.price,
+                date: result.date,
+                market: result.market,
+                quoteCurrency: result.quoteCurrency,
+                converted
+            };
+        } catch {
+            failed.push(sym);
+        }
+    }));
+
+    return { quotes, failed, source: 'FinMind 公開收盤報價' };
+};
+
 // 正規化持股資料（向下相容舊版僅有 { symbol, qty, price(總市值) } 的格式）
 export const normalizeHolding = (h = {}) => {
     const symbol = String(h.symbol || '').trim().toUpperCase();

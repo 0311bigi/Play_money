@@ -1,11 +1,62 @@
+import { useState } from 'react';
 import { Icon } from './Icon';
-import { safeNum } from '../utils';
+import { safeNum, fetchLatestStockQuotes } from '../utils';
 
 export const MarketValueModal = ({ 
     editTarget, holdingForm, setHoldingForm, newMarketValue, setNewMarketValue, 
     exchangeRates, handleUpdateMarketValue, setModal 
 }) => {
+    const [fetchingQuotes, setFetchingQuotes] = useState(false);
+    const [quoteStatus, setQuoteStatus] = useState(null);
+
     if (!editTarget) return null;
+
+    const validSymbols = holdingForm.map(h => String(h.symbol || '').trim().toUpperCase()).filter(Boolean);
+
+    const handleFetchStockQuotes = async () => {
+        if (validSymbols.length === 0) {
+            alert('請先新增並輸入股票代號（如 0050、2330、VOO）');
+            return;
+        }
+        setFetchingQuotes(true);
+        setQuoteStatus(null);
+        try {
+            const { quotes, failed, source } = await fetchLatestStockQuotes(
+                validSymbols,
+                editTarget.currency || 'TWD',
+                exchangeRates
+            );
+            let updatedCount = 0;
+            let latestDate = '';
+            let anyConverted = false;
+
+            const nextHoldings = holdingForm.map(item => {
+                const sym = String(item.symbol || '').trim().toUpperCase();
+                const q = quotes[sym];
+                if (!q) return item;
+                updatedCount++;
+                if (q.date && q.date > latestDate) latestDate = q.date;
+                if (q.converted) anyConverted = true;
+                const qty = parseFloat(item.qty) || 0;
+                return {
+                    ...item,
+                    symbol: sym,
+                    unitPrice: q.price,
+                    price: qty > 0 ? parseFloat((qty * q.price).toFixed(2)) : (parseFloat(item.price) || 0)
+                };
+            });
+
+            if (updatedCount > 0) {
+                setHoldingForm(nextHoldings);
+            }
+            setQuoteStatus({ updatedCount, failed, latestDate, source, anyConverted });
+        } catch (err) {
+            console.error('抓取最新股價失敗:', err);
+            alert(`❌ 抓取股價失敗：${err?.message || '請稍後再試'}`);
+        } finally {
+            setFetchingQuotes(false);
+        }
+    };
 
     const getRowTotal = (h) => {
         const qty = parseFloat(h.qty) || 0;
@@ -57,13 +108,42 @@ export const MarketValueModal = ({
     return (
         <div className="fixed inset-0 z-[200] bg-black/50 flex items-center justify-center p-3 sm:p-4">
             <div className="bg-white w-full max-w-lg p-5 rounded-2xl max-h-[92vh] flex flex-col">
-                <div className="flex items-baseline justify-between mb-3">
+                <div className="flex items-start justify-between gap-2 mb-3">
                     <div>
                         <h3 className="font-bold text-xl text-stone-800">持倉與市值管理</h3>
-                        <p className="text-xs text-stone-500">{editTarget.name} ({editTarget.currency})</p>
+                        <p className="text-xs text-stone-500">{editTarget.name} ({editTarget.currency})｜共 {holdingForm.length} 檔</p>
                     </div>
-                    <span className="text-xs font-bold text-stone-400">共 {holdingForm.length} 檔</span>
+                    {holdingForm.length > 0 && (
+                        <button
+                            type="button"
+                            onClick={handleFetchStockQuotes}
+                            disabled={fetchingQuotes || validSymbols.length === 0}
+                            className="text-xs bg-indigo-50 text-indigo-600 border border-indigo-100 font-bold px-3 py-1.5 rounded-lg hover:bg-indigo-100 transition-colors disabled:opacity-50 shrink-0 flex items-center gap-1"
+                        >
+                            <Icon name="refresh-cw" size={12} className={fetchingQuotes ? 'animate-spin' : ''}/>
+                            {fetchingQuotes ? '抓取中...' : '更新最新股價'}
+                        </button>
+                    )}
                 </div>
+
+                {quoteStatus && (
+                    <div className={`mb-3 px-3 py-2 rounded-xl text-[11px] font-medium border ${quoteStatus.updatedCount > 0 ? 'bg-emerald-50 border-emerald-100 text-emerald-700' : 'bg-amber-50 border-amber-200 text-amber-700'}`}>
+                        {quoteStatus.updatedCount > 0 ? (
+                            <span>
+                                ✅ 已更新 <b>{quoteStatus.updatedCount}</b> 檔最新收盤價（{quoteStatus.latestDate || '最新交易日'}，來源：FinMind）
+                                {quoteStatus.anyConverted && '｜已自動依匯率換算幣別'}
+                                ，確認無誤請點下方「更新」儲存。
+                            </span>
+                        ) : (
+                            <span>⚠️ 查無對應報價，請確認股票代號是否正確（台股如 0050、2330；美股如 VOO、AAPL）。</span>
+                        )}
+                        {quoteStatus.failed?.length > 0 && (
+                            <span className="block mt-0.5 text-amber-700 font-bold">
+                                未匹配代號：{quoteStatus.failed.join('、')}
+                            </span>
+                        )}
+                    </div>
+                )}
 
                 <div className="mb-4 bg-stone-50 p-3.5 rounded-xl text-center border border-stone-100">
                     <p className="text-xs text-stone-400 font-bold mb-0.5">當前總市值 ({editTarget.currency})</p>

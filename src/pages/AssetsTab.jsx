@@ -7,6 +7,7 @@ export const AssetsTab = ({
     stats, retireProgress, retirementInsight, recurring,
     accounts, exchangeRates, trendData, analysisData,
     assetSnapshots = {}, milestonesConfig = {}, handleSaveMilestoneDate,
+    handleRefreshAllStockPrices, isRefreshingStocks = false,
     setEditTarget, setModal, setViewingAccount, setAccountDetailMonth, currentLedgerMonth,
     dragItem, dragOverItem, handleSort, handleMoveAccount, openAccModalCorrect, deleteData,
     setHoldingForm, setNewMarketValue, showArchived, setShowArchived,
@@ -216,10 +217,11 @@ export const AssetsTab = ({
                     <Icon name={retirementInsight.icon} size={14} className="mt-0.5 shrink-0"/>
                     <span>
                         {retirementInsight.status === 'achieved' && '🎉 恭喜！總資產已達成設定的 FIRE 目標！'}
-                        {retirementInsight.status === 'ahead' && `🚀 近 6 月均存 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}，純儲蓄約 ${retirementInsight.estYears} 年達標（超前原定 ${retirementInsight.targetYears} 年）`}
-                        {retirementInsight.status === 'behind' && `🎯 近 6 月均存 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}，純儲蓄約需 ${retirementInsight.estYears} 年（原定 ${retirementInsight.targetYears} 年，可搭配投資複利加速）`}
-                        {retirementInsight.status === 'negative' && `📉 近 6 月均存為負（-$${fmt(Math.round(Math.abs(retirementInsight.avgMonthlySavings)))}/月），建議至分析頁檢視支出結構`}
-                        {retirementInsight.status === 'no_data' && '💡 持續記帳累積收支紀錄後，將自動推估 FIRE 達標年限'}
+                        {retirementInsight.status === 'ahead' && `🚀 近 ${retirementInsight.sampleMonthsCount || 6} 月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}（年化 ${retirementInsight.expectedReturn}% 複利），約 ${retirementInsight.estYears} 年達標（超前原定 ${retirementInsight.targetYears} 年）`}
+                        {retirementInsight.status === 'behind' && `🎯 近 ${retirementInsight.sampleMonthsCount || 6} 月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))}（年化 ${retirementInsight.expectedReturn}% 複利），約需 ${retirementInsight.estYears} 年達標（原定 ${retirementInsight.targetYears} 年）`}
+                        {retirementInsight.status === 'over_100' && `🎯 以近月均存投 $${fmt(Math.round(retirementInsight.avgMonthlySavings))} 與年化 ${retirementInsight.expectedReturn}% 複利推估，達標仍需超過 100 年，建議檢視儲蓄率或退休目標`}
+                        {retirementInsight.status === 'negative' && `📉 近期完整月份平均淨存為負（-$${fmt(Math.round(Math.abs(retirementInsight.avgMonthlySavings)))}/月），建議至分析頁檢視支出結構`}
+                        {retirementInsight.status === 'no_data' && '💡 持續記帳累積收支紀錄後，將自動依複利推估 FIRE 達標年限'}
                     </span>
                 </div>
             </div>
@@ -344,20 +346,38 @@ export const AssetsTab = ({
                 </div>
             </div>
             
-            {activeAccounts.length > 0 && (
-                <div className="flex items-center justify-between px-1 pt-1">
+            {activeAccounts.length > 0 && (() => {
+                const hasAnyHoldings = activeAccounts.some(
+                    a => a.type === 'invest' && Array.isArray(a.holdings) && a.holdings.some(h => String(h.symbol || '').trim() !== '')
+                );
+                return (
+                <div className="flex items-center justify-between px-1 pt-1 gap-2">
                     <span className="text-xs font-bold text-stone-400">我的帳戶 ({activeAccounts.length})</span>
-                    {activeAccounts.length > 1 && (
-                        <button
-                            onClick={() => setIsSortingAccounts(!isSortingAccounts)}
-                            className={`text-xs font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors ${isSortingAccounts ? 'bg-rose-500 text-white shadow-sm' : 'bg-stone-100 text-stone-500 hover:bg-stone-200'}`}
-                        >
-                            <Icon name={isSortingAccounts ? 'check' : 'arrow-up-down'} size={13} />
-                            {isSortingAccounts ? '完成排序' : '調整排序'}
-                        </button>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                        {hasAnyHoldings && handleRefreshAllStockPrices && (
+                            <button
+                                type="button"
+                                onClick={handleRefreshAllStockPrices}
+                                disabled={isRefreshingStocks}
+                                className="text-xs font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors bg-indigo-50 text-indigo-600 hover:bg-indigo-100 disabled:opacity-50"
+                            >
+                                <Icon name="refresh-cw" size={12} className={isRefreshingStocks ? 'animate-spin' : ''} />
+                                {isRefreshingStocks ? '更新股價中...' : '更新股價'}
+                            </button>
+                        )}
+                        {activeAccounts.length > 1 && (
+                            <button
+                                onClick={() => setIsSortingAccounts(!isSortingAccounts)}
+                                className={`text-xs font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors ${isSortingAccounts ? 'bg-rose-500 text-white shadow-sm' : 'bg-stone-100 text-stone-500 hover:bg-stone-200'}`}
+                            >
+                                <Icon name={isSortingAccounts ? 'check' : 'arrow-up-down'} size={13} />
+                                {isSortingAccounts ? '完成排序' : '調整排序'}
+                            </button>
+                        )}
+                    </div>
                 </div>
-            )}
+                );
+            })()}
 
             <div className="grid gap-3">
                 {activeAccounts.map((acc, activeIdx) => {

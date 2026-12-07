@@ -128,15 +128,17 @@ export const useLedgerStats = ({
         const age = parseFloat(r.currentAge) || 30;
         const rAge = parseFloat(r.retireAge) || 60;
         const expense = parseFloat(r.monthlyExpense) || 30000;
-        const infl = parseFloat(r.inflation) || 2;
+        const infl = (r.inflation !== undefined && r.inflation !== '') ? parseFloat(r.inflation) : 2;
+        const expectedReturn = (r.expectedReturn !== undefined && r.expectedReturn !== '') ? parseFloat(r.expectedReturn) : 6;
         const years = Math.max(0, rAge - age);
         const target = expense * Math.pow(1 + (infl/100), years) * 12 * 25;
         const pct = target > 0 ? Math.min(100, (stats.totalAsset / target) * 100) : 0;
-        return { target, pct, years };
+        return { target, pct, years, expectedReturn };
     }, [retirement, stats.totalAsset]);
     
-    // 4. 退休洞察（依近 6 個月平均淨存推估 FIRE 達標年限，與 AI 管家的短期現金流警示區隔）
+    // 4. 退休洞察（排除未結束當月 + 加回投資類別支出 + 套用投資年化複利推估達標年限）
     const retirementInsight = useMemo(() => {
+        const expectedReturn = Number.isFinite(retireProgress.expectedReturn) ? Math.max(0, retireProgress.expectedReturn) : 6;
         const remainingTarget = Math.max(0, retireProgress.target - stats.totalAsset);
         if (retireProgress.target > 0 && remainingTarget <= 0) {
             return {
@@ -145,38 +147,105 @@ export const useLedgerStats = ({
                 color: 'text-emerald-300',
                 bg: 'bg-emerald-500/20',
                 avgMonthlySavings: 0,
+                expectedReturn,
                 estYears: 0,
                 targetYears: retireProgress.years
             };
         }
 
-        const activeMonths = trendData.filter(d => d.income > 0 || d.expense > 0);
-        if (activeMonths.length === 0) {
+        // 取「過去已完整結束的近 6 個月」（不含尚未過完的當月，避免月初發薪前拉低均值）
+        const today = new Date();
+        const completedMonths = [];
+        for (let i = 6; i >= 1; i--) {
+            const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
+            const mStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+            completedMonths.push({ month: mStr, income: 0, consumptionExpense: 0, hasActivity: false });
+        }
+
+        const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
+        const currentMonthBucket = { month: currentMonthStr, income: 0, consumptionExpense: 0, hasActivity: false };
+
+        transactions.forEach(t => {
+            if (t.type !== 'income' && t.type !== 'expense') return;
+            const m = String(t.date || '').substring(0, 7);
+            const targetBucket = m === currentMonthStr
+                ? currentMonthBucket
+                : completedMonths.find(b => b.month === m);
+            if (!targetBucket) return;
+
+            const baseAmt = getBaseAmt(t, accounts, exchangeRates);
+            targetBucket.hasActivity = true;
+            if (t.type === 'income') {
+                targetBucket.income += baseAmt;
+            } else if (t.type === 'expense') {
+                // 若使用者將定期定額／買股記在支出類別「投資」（且非投資虧損），視為資產累積而非消費支出
+                const isInvestAllocation = String(t.category || '').includes('投資') && !String(t.note || '').includes('虧損');
+                if (!isInvestAllocation) {
+                    targetBucket.consumptionExpense += baseAmt;
+                }
+            }
+        });
+
+        const activeCompleted = completedMonths.filter(b => b.hasActivity);
+        const sampleBuckets = activeCompleted.length > 0
+            ? activeCompleted
+            : (currentMonthBucket.hasActivity ? [currentMonthBucket] : []);
+
+        if (sampleBuckets.length === 0) {
             return {
                 status: 'no_data',
                 icon: 'sparkles',
                 color: 'text-stone-300',
                 bg: 'bg-white/10',
                 avgMonthlySavings: 0,
+                expectedReturn,
                 estYears: null,
                 targetYears: retireProgress.years
             };
         }
 
-        const avgMonthlySavings = activeMonths.reduce((s, d) => s + (d.income - d.expense), 0) / activeMonths.length;
-        if (avgMonthlySavings <= 0) {
+        const avgMonthlySavings = sampleBuckets.reduce((s, b) => s + (b.income - b.consumptionExpense), 0) / sampleBuckets.length;
+        const monthlyRate = (expectedReturn / 100) / 12;
+        const startAsset = Math.max(0, stats.totalAsset || 0);
+
+        // 若既有資產複利加上每月淨存投完全無法增長，顯示負成長提示
+        const firstMonthGain = startAsset * monthlyRate + avgMonthlySavings;
+        if (firstMonthGain <= 0) {
             return {
                 status: 'negative',
                 icon: 'alert-triangle',
                 color: 'text-rose-300',
                 bg: 'bg-rose-500/20',
                 avgMonthlySavings,
+                expectedReturn,
                 estYears: null,
                 targetYears: retireProgress.years
             };
         }
 
-        const estYears = parseFloat((remainingTarget / (avgMonthlySavings * 12)).toFixed(1));
+        // 按月複利模擬：既有總資產滾存 + 每月持續投入
+        let bal = startAsset;
+        let months = 0;
+        const MAX_MONTHS = 1200; // 100 年上限
+        while (bal < retireProgress.target && months < MAX_MONTHS) {
+            bal = bal * (1 + monthlyRate) + avgMonthlySavings;
+            months++;
+        }
+
+        if (bal < retireProgress.target) {
+            return {
+                status: 'over_100',
+                icon: 'target',
+                color: 'text-amber-300',
+                bg: 'bg-amber-500/20',
+                avgMonthlySavings,
+                expectedReturn,
+                estYears: 100,
+                targetYears: retireProgress.years
+            };
+        }
+
+        const estYears = parseFloat((months / 12).toFixed(1));
         const isAhead = retireProgress.years > 0 && estYears <= retireProgress.years;
         return {
             status: isAhead ? 'ahead' : 'behind',
@@ -184,10 +253,12 @@ export const useLedgerStats = ({
             color: isAhead ? 'text-emerald-300' : 'text-amber-300',
             bg: isAhead ? 'bg-emerald-500/20' : 'bg-amber-500/20',
             avgMonthlySavings,
+            expectedReturn,
             estYears,
-            targetYears: retireProgress.years
+            targetYears: retireProgress.years,
+            sampleMonthsCount: sampleBuckets.length
         };
-    }, [retireProgress, stats.totalAsset, trendData]);
+    }, [retireProgress, stats.totalAsset, transactions, accounts, exchangeRates]);
     
     // 5. 首頁月預算進度（統一作為首頁預算狀態來源）
     const homeInsight = useMemo(() => {
