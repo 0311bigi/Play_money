@@ -164,10 +164,11 @@ function App() {
                         const app = existingApps.length > 0 ? window.FirebaseSDK.getApp() : window.FirebaseSDK.initializeApp(cfg);
                         fbRef.current = window.FirebaseSDK;
                         try {
+                            // 優先使用同步的 browserLocalPersistence (localStorage)，避免 iOS Safari / PWA 背景恢復時 IndexedDB 鎖死或遺失登入狀態
                             authRef.current = window.FirebaseSDK.initializeAuth(app, {
                                 persistence: [
-                                    window.FirebaseSDK.indexedDBLocalPersistence,
-                                    window.FirebaseSDK.browserLocalPersistence
+                                    window.FirebaseSDK.browserLocalPersistence,
+                                    window.FirebaseSDK.indexedDBLocalPersistence
                                 ],
                                 popupRedirectResolver: window.FirebaseSDK.browserPopupRedirectResolver
                             });
@@ -217,37 +218,64 @@ function App() {
     useEffect(() => {
         if (!sdkReady || !authRef.current) return;
         let isCancelled = false;
-        let unsubAuth = null;
+
+        // 先註冊監聽，確保不會漏接任何還原或登入事件
+        const unsubAuth = fbRef.current.onAuthStateChanged(authRef.current, (u) => {
+            if (isCancelled) return;
+            if (u) {
+                if (!u.isAnonymous) {
+                    localStorage.setItem('my_ledger_had_google_login', 'true');
+                    if (u.email) localStorage.setItem('my_ledger_last_google_email', u.email);
+                }
+                setError(null);
+                setUser(u);
+                setLoading(false);
+            }
+        });
 
         const setupAuth = async () => {
             try {
-                // 等待 Firebase 先從 IndexedDB / localStorage 完整還原既有的 Google 登入狀態
+                // 若先前使用 redirect 登入返回，先處理回傳結果
+                if (typeof fbRef.current.getRedirectResult === 'function') {
+                    try {
+                        await fbRef.current.getRedirectResult(authRef.current, fbRef.current.browserPopupRedirectResolver);
+                    } catch (redirErr) {
+                        console.log('Redirect 登入檢查:', redirErr?.code || redirErr?.message);
+                    }
+                }
+                if (isCancelled) return;
+
+                // 等待 Firebase 先從 localStorage / IndexedDB 完整還原既有的登入狀態
                 if (typeof authRef.current.authStateReady === 'function') {
                     await authRef.current.authStateReady();
                 }
                 if (isCancelled) return;
 
                 if (authRef.current.currentUser) {
+                    const cur = authRef.current.currentUser;
+                    if (!cur.isAnonymous) {
+                        localStorage.setItem('my_ledger_had_google_login', 'true');
+                        if (cur.email) localStorage.setItem('my_ledger_last_google_email', cur.email);
+                    }
                     setError(null);
-                    setUser(authRef.current.currentUser);
+                    setUser(cur);
+                    setLoading(false);
                 } else {
-                    try {
-                        await fbRef.current.signInAnonymously(authRef.current);
-                    } catch (e) {
-                        if (!isCancelled) {
-                            setError({ title: "登入失敗", message: e?.message || "請檢查網域授權" });
-                            setLoading(false);
+                    const hadGoogleLogin = localStorage.getItem('my_ledger_had_google_login') === 'true';
+                    if (hadGoogleLogin) {
+                        // 曾經登入過 Google 的裝置絕不自動用匿名帳號覆蓋，避免蓋掉原本登入紀錄
+                        setLoading(false);
+                    } else {
+                        try {
+                            await fbRef.current.signInAnonymously(authRef.current);
+                        } catch (e) {
+                            if (!isCancelled) {
+                                setError({ title: "登入失敗", message: e?.message || "請檢查網域授權" });
+                                setLoading(false);
+                            }
                         }
                     }
                 }
-
-                unsubAuth = fbRef.current.onAuthStateChanged(authRef.current, (u) => {
-                    if (isCancelled) return;
-                    if (u) {
-                        setError(null);
-                        setUser(u);
-                    }
-                });
             } catch (err) {
                 console.error('Auth 初始化失敗:', err);
                 if (!isCancelled) {
@@ -260,21 +288,54 @@ function App() {
         setupAuth();
         return () => {
             isCancelled = true;
-            if (unsubAuth) unsubAuth();
+            unsubAuth();
         };
     }, [sdkReady]);
 
     const handleGoogleLogin = async () => { 
         try {
             setError(null);
+            if (typeof fbRef.current.setPersistence === 'function' && fbRef.current.browserLocalPersistence) {
+                try {
+                    await fbRef.current.setPersistence(authRef.current, fbRef.current.browserLocalPersistence);
+                } catch {
+                    // ignore if already initialized
+                }
+            }
             const provider = new fbRef.current.GoogleAuthProvider();
-            await fbRef.current.signInWithPopup(
+            const lastEmail = localStorage.getItem('my_ledger_last_google_email');
+            if (lastEmail) {
+                provider.setCustomParameters({ login_hint: lastEmail });
+            }
+            const res = await fbRef.current.signInWithPopup(
                 authRef.current,
                 provider,
                 fbRef.current.browserPopupRedirectResolver
             );
-        } 
-        catch(e) { setError({title:"登入錯誤", message:e.message}); } 
+            if (res?.user && !res.user.isAnonymous) {
+                localStorage.setItem('my_ledger_had_google_login', 'true');
+                if (res.user.email) localStorage.setItem('my_ledger_last_google_email', res.user.email);
+                setUser(res.user);
+                setLoading(false);
+            }
+        } catch(e) {
+            // 若在手機 PWA 環境彈窗被阻擋，自動改用 redirect 登入
+            if ((e?.code === 'auth/popup-blocked' || e?.code === 'auth/operation-not-supported-in-this-environment') && typeof fbRef.current.signInWithRedirect === 'function') {
+                try {
+                    const provider = new fbRef.current.GoogleAuthProvider();
+                    const lastEmail = localStorage.getItem('my_ledger_last_google_email');
+                    if (lastEmail) provider.setCustomParameters({ login_hint: lastEmail });
+                    await fbRef.current.signInWithRedirect(authRef.current, provider, fbRef.current.browserPopupRedirectResolver);
+                    return;
+                } catch (redirErr) {
+                    setError({ title: "登入錯誤", message: redirErr?.message || e?.message });
+                    return;
+                }
+            }
+            if (e?.code !== 'auth/popup-closed-by-user' && e?.code !== 'auth/cancelled-popup-request') {
+                setError({ title: "登入錯誤", message: e?.message || '登入失敗，請再試一次' });
+            }
+        }
     };
 
     useEffect(() => {
@@ -1547,6 +1608,31 @@ function App() {
         return (
             <div className="h-screen flex items-center justify-center bg-stone-50">
                 <Icon name="loader-2" className="animate-spin text-stone-500" size={40}/>
+            </div>
+        );
+    }
+
+    if (!user) {
+        const lastEmail = localStorage.getItem('my_ledger_last_google_email');
+        return (
+            <div className="min-h-screen bg-stone-50 flex items-center justify-center p-6">
+                <div className="bg-white max-w-sm w-full p-8 rounded-3xl shadow-xl text-center space-y-5">
+                    <div className="mx-auto w-16 h-16 rounded-2xl bg-rose-500 text-white flex items-center justify-center shadow-lg shadow-rose-200">
+                        <Icon name="book" size={32}/>
+                    </div>
+                    <div>
+                        <h2 className="text-xl font-bold text-stone-800">歡迎回到日常帳本</h2>
+                        <p className="text-xs text-stone-400 mt-1.5 leading-relaxed">
+                            {lastEmail ? `請登入您的 Google 帳號（${lastEmail}）以同步雲端帳務資料` : '請登入您的 Google 帳號以同步雲端帳務資料'}
+                        </p>
+                    </div>
+                    <button
+                        onClick={handleGoogleLogin}
+                        className="w-full bg-rose-500 hover:bg-rose-600 text-white py-3.5 rounded-xl font-bold shadow-lg shadow-rose-200 transition-colors"
+                    >
+                        使用 Google 帳號登入
+                    </button>
+                </div>
             </div>
         );
     }
