@@ -104,6 +104,18 @@ export const AssetsTab = ({
         }
     });
 
+    const fmtAccAmt = (acc, val) => {
+        const cur = acc?.currency || 'TWD';
+        const rounded = cur === 'TWD' ? Math.round(val) : parseFloat(val.toFixed(2));
+        return cur === 'TWD' ? `$${fmt(rounded)}` : `${cur} $${fmt(rounded)}`;
+    };
+
+    const fmtAccShortfall = (acc, val) => {
+        const cur = acc?.currency || 'TWD';
+        const rounded = cur === 'TWD' ? Math.ceil(val) : parseFloat(val.toFixed(2));
+        return cur === 'TWD' ? `$${fmt(rounded)}` : `${cur} $${fmt(rounded)}`;
+    };
+
     const accountShortfalls = [];
     Object.values(upcomingByAccId).forEach(entry => {
         const rate = getRate(entry.acc.id);
@@ -117,11 +129,11 @@ export const AssetsTab = ({
 
         if (entry.shortfallTwd > 1) {
             const parts = [];
-            if (entry.cardDebtTwd > 0) parts.push(`卡費 $${fmt(Math.round(entry.cardDebtTwd))}`);
-            if (entry.fixedCostTwd > 0) parts.push(`定期/固定 $${fmt(Math.round(entry.fixedCostTwd))}`);
+            if (entry.cardDebtTwd > 0) parts.push(`卡費 ${fmtAccAmt(entry.acc, entry.cardDebtNative)}`);
+            if (entry.fixedCostTwd > 0) parts.push(`定期/固定 ${fmtAccAmt(entry.acc, entry.fixedCostNative)}`);
             accountShortfalls.push({
                 ...entry,
-                label: `${entry.acc.name} 缺 $${fmt(Math.ceil(entry.shortfallTwd))}${parts.length > 0 ? `（${parts.join(' + ')}）` : ''}`
+                label: `${entry.acc.name} 缺 ${fmtAccShortfall(entry.acc, entry.shortfallNative)}${parts.length > 0 ? `（${parts.join(' + ')}）` : ''}`
             });
         }
     });
@@ -421,8 +433,8 @@ export const AssetsTab = ({
                                         </div>
                                     </div>
 
-                                    <p className={`text-2xl font-black tabular-nums ml-7 ${isDebt && bal < 0 ? 'text-rose-600' : 'text-stone-800'}`}>
-                                        {!isPrivacyMode && isDebt && bal < 0 ? '-' : ''}${fmt(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
+                                    <p className={`text-2xl font-black tabular-nums ml-7 ${bal < 0 ? 'text-rose-600' : 'text-stone-800'}`}>
+                                        {!isPrivacyMode && bal < 0 ? '-' : ''}${fmt(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
                                     </p>
 
                                     {acc.currency !== 'TWD' && <p className="text-xs text-stone-400 font-bold tabular-nums ml-7">≈ TWD ${fmt(Math.round((stats.bals[acc.id] || 0) * (exchangeRates[acc.currency] || 1)))}</p>}
@@ -430,8 +442,8 @@ export const AssetsTab = ({
                                     {/* 銀行／現金／電支帳戶：本月待扣（卡費 + 定期定額）防線狀態 */}
                                     {upcoming && upcoming.totalUpcomingTwd > 0 && (() => {
                                         const parts = [];
-                                        if (upcoming.cardDebtTwd > 0) parts.push(`卡費 $${fmt(Math.round(upcoming.cardDebtNative))}`);
-                                        if (upcoming.fixedCostTwd > 0) parts.push(`定期/固定 $${fmt(Math.round(upcoming.fixedCostNative))}`);
+                                        if (upcoming.cardDebtTwd > 0) parts.push(`卡費 ${fmtAccAmt(acc, upcoming.cardDebtNative)}`);
+                                        if (upcoming.fixedCostTwd > 0) parts.push(`定期/固定 ${fmtAccAmt(acc, upcoming.fixedCostNative)}`);
                                         return (
                                             <div className="mt-2 pt-2 border-t border-stone-100 ml-7 mr-6">
                                                 <div className={`inline-flex items-center flex-wrap gap-1 px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums ${
@@ -440,10 +452,10 @@ export const AssetsTab = ({
                                                         : 'bg-emerald-50 text-emerald-700 border border-emerald-100'
                                                 }`}>
                                                     <span>{hasShortfall ? '⚠️' : '✓'}</span>
-                                                    <span>本月待扣 ${fmt(Math.round(upcoming.totalUpcomingNative))}</span>
+                                                    <span>本月待扣 {fmtAccAmt(acc, upcoming.totalUpcomingNative)}</span>
                                                     {parts.length > 0 && <span className="opacity-80 font-medium">（{parts.join(' + ')}）</span>}
                                                     {hasShortfall ? (
-                                                        <span className="text-rose-600 font-black">· 缺 ${fmt(Math.ceil(upcoming.shortfallNative))}</span>
+                                                        <span className="text-rose-600 font-black">· 缺 {fmtAccShortfall(acc, upcoming.shortfallNative)}</span>
                                                     ) : (
                                                         <span className="text-emerald-600">· 餘額充足</span>
                                                     )}
@@ -496,7 +508,6 @@ export const AssetsTab = ({
                                 <div className="grid gap-3 mt-3 opacity-60">
                                     {archivedAccounts.map((acc) => {
                                         const bal = stats.bals[acc.id] || 0;
-                                        const isDebt = (acc.type === 'credit' || acc.type === 'payable');
                                         return (
                                             <div key={acc.id} onClick={() => { setViewingAccount(acc); setAccountDetailMonth(currentLedgerMonth); }} className="bg-stone-100 p-4 rounded-xl border border-stone-200 relative cursor-pointer">
                                                 <div className="absolute top-1/2 right-4 -translate-y-1/2 text-stone-300 pointer-events-none"><Icon name="chevron-right" size={20} /></div>
@@ -512,8 +523,8 @@ export const AssetsTab = ({
                                                         </h3>
                                                     </div>
                                                 </div>
-                                                <p className={`text-2xl font-black tabular-nums ml-10 ${isDebt && bal < 0 ? 'text-stone-600' : 'text-stone-500'}`}>
-                                                    {!isPrivacyMode && isDebt && bal < 0 ? '-' : ''}${fmt(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
+                                                <p className={`text-2xl font-black tabular-nums ml-10 ${bal < 0 ? 'text-stone-600' : 'text-stone-500'}`}>
+                                                    {!isPrivacyMode && bal < 0 ? '-' : ''}${fmt(Math.abs(bal))} <span className="text-xs text-stone-400 font-normal">{acc.currency}</span>
                                                 </p>
                                             </div>
                                         );
