@@ -1,12 +1,22 @@
-import React from 'react';
+import React, { useState, useMemo } from 'react';
 import { Icon } from './Icon';
-import { safeNum, normalizeHoldings, decomposeSettlementLegs, evaluateAmountExpression } from '../utils';
+import {
+    safeNum,
+    normalizeHoldings,
+    decomposeSettlementLegs,
+    evaluateAmountExpression,
+    addMonths,
+    getLocalToday,
+    createDefaultInstallment,
+    buildInstallmentSchedule
+} from '../utils';
 
 export const TransactionModal = ({
     txForm, setTxForm, editingTx,
     categories, accounts, exchangeRates, stats,
     isOffset, setIsOffset, offsetTargetId, setOffsetTargetId,
     installment, setInstallment,
+    relatedInstallmentTxs = [], onSaveInstallmentGroup,
     isAdvanceSplit, setIsAdvanceSplit, splitData,
     recentDebtors = [], onPickRecentDebtor,
     stockForm, setStockForm,
@@ -16,6 +26,100 @@ export const TransactionModal = ({
     handleTxSave, onDuplicateTx,
     setModal, setEditingCategory, setEditingCategoryType
 }) => {
+    const [showScheduleOverride, setShowScheduleOverride] = useState(null);
+    const [isBatchEditingGroup, setIsBatchEditingGroup] = useState(false);
+    const [batchFeeRecordType, setBatchFeeRecordType] = useState('merge');
+    const [batchRows, setBatchRows] = useState(() =>
+        (relatedInstallmentTxs || []).map(tx => ({
+            id: tx.id,
+            date: tx.date || getLocalToday(),
+            amount: tx.amount !== undefined && tx.amount !== null ? String(tx.amount) : '',
+            extraFee: '',
+            note: tx.note || '',
+            isReconciled: !!tx.isReconciled,
+            isInstallmentFee: !!tx.isInstallmentFee
+        }))
+    );
+
+    const isEditingInstallmentGroup = Boolean(editingTx && relatedInstallmentTxs.length > 1 && onSaveInstallmentGroup);
+
+    const parsedTopAmt = useMemo(() => {
+        const evalStr = evaluateAmountExpression(txForm.amount);
+        const n = parseFloat(evalStr);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+    }, [txForm.amount]);
+
+    const currentPeriods = Math.min(36, Math.max(2, parseInt(installment?.periods, 10) || 3));
+    const instFeeMode = installment?.feeMode || 'none';
+    const instFeeAmount = installment?.feeAmount || 0;
+    const instRemainderOn = installment?.remainderOn || 'first';
+    const instCustomRows = installment?.customRows;
+
+    const autoSchedule = useMemo(() => buildInstallmentSchedule({
+        totalAmount: parsedTopAmt,
+        periods: currentPeriods,
+        feeMode: instFeeMode,
+        feeAmount: instFeeAmount,
+        remainderOn: instRemainderOn
+    }), [parsedTopAmt, currentPeriods, instFeeMode, instFeeAmount, instRemainderOn]);
+
+    const activeScheduleRows = useMemo(() => {
+        if (Array.isArray(instCustomRows) && instCustomRows.length === currentPeriods) {
+            return instCustomRows;
+        }
+        return autoSchedule.map(r => ({
+            principal: r.principal === 0 && parsedTopAmt === 0 ? '' : String(r.principal),
+            fee: r.fee > 0 ? String(r.fee) : ''
+        }));
+    }, [instCustomRows, currentPeriods, autoSchedule, parsedTopAmt]);
+
+    const scheduleTotals = useMemo(() => {
+        let principalSum = 0;
+        let feeSum = 0;
+        activeScheduleRows.forEach(r => {
+            principalSum += Math.max(0, parseFloat(r.principal) || 0);
+            feeSum += Math.max(0, parseFloat(r.fee) || 0);
+        });
+        principalSum = parseFloat(principalSum.toFixed(2));
+        feeSum = parseFloat(feeSum.toFixed(2));
+        return {
+            principalSum,
+            feeSum,
+            grandTotal: parseFloat((principalSum + feeSum).toFixed(2))
+        };
+    }, [activeScheduleRows]);
+
+    const isScheduleOpen = showScheduleOverride !== null ? showScheduleOverride : (currentPeriods <= 6);
+
+    const updateInstallmentRow = (rowIdx, field, rawVal) => {
+        const baseRows = activeScheduleRows.map(r => ({ ...r }));
+        baseRows[rowIdx] = { ...baseRows[rowIdx], [field]: rawVal };
+        setInstallment(prev => ({
+            ...createDefaultInstallment(),
+            ...(prev || {}),
+            enabled: true,
+            periods: currentPeriods,
+            customRows: baseRows
+        }));
+    };
+
+    const batchTotals = useMemo(() => {
+        let baseSum = 0;
+        let extraFeeSum = 0;
+        batchRows.forEach(r => {
+            baseSum += Math.max(0, parseFloat(r.amount) || 0);
+            extraFeeSum += Math.max(0, parseFloat(r.extraFee) || 0);
+        });
+        return {
+            baseSum: parseFloat(baseSum.toFixed(2)),
+            extraFeeSum: parseFloat(extraFeeSum.toFixed(2)),
+            grandTotal: parseFloat((baseSum + extraFeeSum).toFixed(2))
+        };
+    }, [batchRows]);
+
+    const updateBatchRow = (idx, field, val) => {
+        setBatchRows(prev => prev.map((row, i) => (i === idx ? { ...row, [field]: val } : row)));
+    };
     const settlementSummary = txForm.type === 'settlement' ? decomposeSettlementLegs(settlementLegs) : null;
     const settlementCurrencies = txForm.type === 'settlement'
         ? new Set(
@@ -147,7 +251,7 @@ export const TransactionModal = ({
                     <button 
                         onClick={()=>{
                             setTxForm({...txForm, type:'income', category: categories['income']?.[0]?.name || '', toAccountId: '', toAmount: ''});
-                            setInstallment({ enabled: false, periods: 3 });
+                            setInstallment(createDefaultInstallment());
                             setIsAdvanceSplit(false);
                             setStockForm({ enabled: false, symbol: '', shares: '' });
                             setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
@@ -159,7 +263,7 @@ export const TransactionModal = ({
                     <button 
                         onClick={()=>{
                             setTxForm({...txForm, type:'transfer', category: '轉帳'});
-                            setInstallment({ enabled: false, periods: 3 });
+                            setInstallment(createDefaultInstallment());
                             setIsAdvanceSplit(false);
                             setStockForm({ enabled: false, symbol: '', shares: '' });
                             setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
@@ -172,7 +276,7 @@ export const TransactionModal = ({
                         <button 
                             onClick={()=>{
                                 setTxForm({...txForm, type:'settlement', category: '', subCategory: ''});
-                                setInstallment({ enabled: false, periods: 3 });
+                                setInstallment(createDefaultInstallment());
                                 setIsOffset(false);
                                 setIsAdvanceSplit(false);
                                 setStockForm({ enabled: false, symbol: '', shares: '' });
@@ -749,122 +853,484 @@ export const TransactionModal = ({
                         <input className="bg-stone-50 p-3 rounded-lg flex-[2] font-bold text-stone-700" placeholder="備註" value={txForm.note} onChange={e=>setTxForm({...txForm, note:e.target.value})} />
                     </div>
                     
-                    {/* 💡 修正分期付款 State 綁定與互斥開關 */}
+                    {/* 💡 分期付款（支援自訂每期金額與手續費）＋ 既有分期群組批次調整 */}
                     {txForm.type === 'expense' && (
                         <div className="space-y-2 pt-2 border-t border-stone-100">
-                            <label className="flex items-center justify-between p-2 cursor-pointer">
-                                <span className="text-sm font-bold text-stone-500">使用待收抵扣 (互抵)</span>
-                                <input 
-                                    type="checkbox" 
-                                    checked={isOffset} 
-                                    onChange={e=>{ 
-                                        const checked = e.target.checked;
-                                        setIsOffset(checked); 
-                                        if(checked) { 
-                                            setIsAdvanceSplit(false); 
-                                            setInstallment({ enabled: false, periods: 3 }); 
-                                        } 
-                                    }} 
-                                />
-                            </label>
-                            
-                            {!isOffset && (
-                                <React.Fragment>
-                                    <label className="flex items-center justify-between p-2 cursor-pointer">
-                                        <span className="text-sm font-bold text-stone-500">分期付款</span>
-                                        <input 
-                                            type="checkbox" 
-                                            checked={!!(installment && installment.enabled)} 
-                                            onChange={e => {
-                                                const checked = e.target.checked;
-                                                setInstallment({
-                                                    enabled: checked,
-                                                    periods: (installment && installment.periods) ? installment.periods : 3
-                                                });
-                                                if (checked) {
-                                                    setIsAdvanceSplit(false); // 勾選分期時關閉多人代墊
-                                                }
-                                            }} 
-                                        />
-                                    </label>
-                                    
-                                    {/* 💡 分期期數選擇選單 */}
-                                    {installment && installment.enabled && (
-                                        <div className="p-3 bg-stone-50 rounded-xl space-y-2 border border-stone-200 animate-in fade-in">
-                                            <div className="flex items-center justify-between">
-                                                <span className="text-xs font-bold text-stone-500">選擇分期期數</span>
-                                                <select 
-                                                    className="bg-white border border-stone-300 p-2 rounded-lg font-bold text-sm text-stone-700 outline-none focus:border-rose-400" 
-                                                    value={installment.periods || 3} 
-                                                    onChange={e => {
-                                                        const p = parseInt(e.target.value) || 3;
-                                                        setInstallment({ enabled: true, periods: p });
-                                                    }}
-                                                >
-                                                    <option value={3}>3 期 (3個月)</option>
-                                                    <option value={6}>6 期 (6個月)</option>
-                                                    <option value={12}>12 期 (12個月)</option>
-                                                    <option value={18}>18 期 (18個月)</option>
-                                                    <option value={24}>24 期 (24個月)</option>
-                                                </select>
-                                            </div>
-                                            {parseFloat(txForm.amount) > 0 && (
-                                                <p className="text-[11px] text-stone-400 text-right font-bold tabular-nums">
-                                                    預計每月扣款: ≈ ${Math.round(parseFloat(txForm.amount) / (installment.periods || 3)).toLocaleString()} / 月
-                                                </p>
-                                            )}
+                            {isEditingInstallmentGroup ? (
+                                <div className="p-3 bg-amber-50/70 rounded-xl border border-amber-200 space-y-3">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-1.5 text-xs font-bold text-amber-800">
+                                            <Icon name="layers" size={15} className="text-amber-600 shrink-0" />
+                                            <span>此筆屬於 {relatedInstallmentTxs.length} 期分期群組</span>
                                         </div>
-                                    )}
+                                        <button
+                                            type="button"
+                                            onClick={() => setIsBatchEditingGroup(prev => !prev)}
+                                            className={`text-xs font-bold px-2.5 py-1 rounded-lg transition-colors shrink-0 ${
+                                                isBatchEditingGroup
+                                                    ? 'bg-stone-800 text-white'
+                                                    : 'bg-white text-amber-700 border border-amber-300 hover:bg-amber-100'
+                                            }`}
+                                        >
+                                            {isBatchEditingGroup ? '取消整組調整' : '一次調整各期金額'}
+                                        </button>
+                                    </div>
 
-                                    <label className="flex items-center justify-between p-2 cursor-pointer">
-                                        <span className="text-sm font-bold text-stone-500">代墊款 (多人)</span>
-                                        <input 
-                                            type="checkbox" 
-                                            checked={isAdvanceSplit} 
-                                            onChange={e => {
-                                                const checked = e.target.checked;
-                                                setIsAdvanceSplit(checked);
-                                                if (checked) {
-                                                    setInstallment({ enabled: false, periods: 3 }); // 勾選代墊時關閉分期
-                                                }
-                                            }} 
-                                        />
-                                    </label>
-                                    
-                                    {isAdvanceSplit && (
-                                        <div className="p-2.5 bg-stone-50 rounded-xl border border-stone-200/80 space-y-2">
-                                            {recentDebtors.length > 0 && onPickRecentDebtor && (
-                                                <div className="space-y-1">
-                                                    <span className="text-[10px] font-bold text-stone-400 block">近期常用對象（點選帶入）</span>
-                                                    <div className="flex flex-wrap gap-1.5">
-                                                        {recentDebtors.map(name => {
-                                                            const isPicked = splitData.advances.some(a => String(a.debtor || '').trim() === name);
-                                                            return (
-                                                                <button
-                                                                    key={name}
-                                                                    type="button"
-                                                                    onClick={() => onPickRecentDebtor(name)}
-                                                                    className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-colors ${isPicked ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-stone-600 border-stone-200 hover:border-indigo-300 hover:text-indigo-600'}`}
-                                                                >
-                                                                    {name}
-                                                                </button>
-                                                            );
-                                                        })}
+                                    {!isBatchEditingGroup ? (
+                                        <p className="text-[11px] text-amber-700/90 leading-relaxed">
+                                            直接按「儲存」只會修改目前這一期；若各期金額或手續費與帳單不符，可點上方一次核對並修改整組（會保留已對帳勾選狀態）。
+                                        </p>
+                                    ) : (
+                                        <div className="space-y-2.5 animate-in fade-in">
+                                            <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                                                {batchRows.map((row, idx) => {
+                                                    const rowAmt = Math.max(0, parseFloat(row.amount) || 0);
+                                                    const rowFee = Math.max(0, parseFloat(row.extraFee) || 0);
+                                                    const isCurrent = row.id === editingTx?.id;
+                                                    return (
+                                                        <div
+                                                            key={row.id}
+                                                            className={`p-2.5 rounded-lg border bg-white space-y-2 ${
+                                                                isCurrent ? 'border-rose-300 ring-1 ring-rose-100' : 'border-stone-200'
+                                                            }`}
+                                                        >
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <div className="flex items-center gap-1.5 min-w-0">
+                                                                    <span className="text-xs font-black text-stone-700 shrink-0">
+                                                                        {row.isInstallmentFee ? '手續費' : `第 ${idx + 1} 期`}
+                                                                    </span>
+                                                                    {isCurrent && (
+                                                                        <span className="text-[10px] bg-rose-50 text-rose-600 px-1.5 py-0.5 rounded font-bold shrink-0">目前這筆</span>
+                                                                    )}
+                                                                    {row.isReconciled && (
+                                                                        <span className="text-[10px] bg-emerald-50 text-emerald-600 px-1.5 py-0.5 rounded font-bold shrink-0">✓ 已對帳</span>
+                                                                    )}
+                                                                </div>
+                                                                <input
+                                                                    type="date"
+                                                                    value={row.date}
+                                                                    onChange={e => updateBatchRow(idx, 'date', e.target.value)}
+                                                                    className="text-xs font-bold text-stone-600 bg-stone-50 border border-stone-200 rounded px-2 py-1 tabular-nums"
+                                                                />
+                                                            </div>
+                                                            <div className="grid grid-cols-2 gap-2">
+                                                                <div>
+                                                                    <label className="text-[10px] font-bold text-stone-400 block mb-0.5">本期金額</label>
+                                                                    <input
+                                                                        type="number"
+                                                                        step="any"
+                                                                        min="0"
+                                                                        value={row.amount}
+                                                                        onChange={e => updateBatchRow(idx, 'amount', e.target.value)}
+                                                                        className="w-full p-2 bg-stone-50 border border-stone-200 rounded-lg text-sm font-bold text-stone-800 tabular-nums outline-none focus:border-rose-400"
+                                                                    />
+                                                                </div>
+                                                                <div>
+                                                                    <label className="text-[10px] font-bold text-stone-400 block mb-0.5">追加手續費（選填）</label>
+                                                                    <input
+                                                                        type="number"
+                                                                        step="any"
+                                                                        min="0"
+                                                                        placeholder="0"
+                                                                        value={row.extraFee}
+                                                                        onChange={e => updateBatchRow(idx, 'extraFee', e.target.value)}
+                                                                        className="w-full p-2 bg-stone-50 border border-stone-200 rounded-lg text-sm font-bold text-amber-700 tabular-nums outline-none focus:border-amber-400"
+                                                                    />
+                                                                </div>
+                                                            </div>
+                                                            {rowFee > 0 && (
+                                                                <div className="text-[11px] text-right font-bold text-stone-500 tabular-nums">
+                                                                    含追加手續費小計：${safeNum(rowAmt + rowFee)}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+
+                                            {batchTotals.extraFeeSum > 0 && (
+                                                <div className="bg-white p-2.5 rounded-lg border border-amber-200 space-y-1.5">
+                                                    <span className="text-[11px] font-bold text-stone-500 block">追加手續費紀錄方式</span>
+                                                    <div className="grid grid-cols-2 gap-1.5">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setBatchFeeRecordType('merge')}
+                                                            className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition-colors ${
+                                                                batchFeeRecordType === 'merge'
+                                                                    ? 'bg-stone-800 text-white border-stone-800'
+                                                                    : 'bg-stone-50 text-stone-600 border-stone-200'
+                                                            }`}
+                                                        >
+                                                            併入該期金額
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setBatchFeeRecordType('separate')}
+                                                            className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition-colors ${
+                                                                batchFeeRecordType === 'separate'
+                                                                    ? 'bg-stone-800 text-white border-stone-800'
+                                                                    : 'bg-stone-50 text-stone-600 border-stone-200'
+                                                            }`}
+                                                        >
+                                                            獨立新增手續費
+                                                        </button>
                                                     </div>
                                                 </div>
                                             )}
-                                            {splitData.advances.map((adv, idx) => (
-                                                <div key={idx} className="flex gap-2">
-                                                    <input placeholder="對象" className="bg-white border border-stone-200 p-2 rounded-lg w-1/2 text-sm" value={adv.debtor} onChange={e=>updateAdvanceRow(idx, 'debtor', e.target.value)} />
-                                                    <input type="number" placeholder="金額" className="bg-white border border-stone-200 p-2 rounded-lg w-1/3 text-sm tabular-nums" value={adv.amount} onChange={e=>updateAdvanceRow(idx, 'amount', e.target.value)} />
-                                                    {splitData.advances.length > 1 && <button onClick={()=>removeAdvanceRow(idx)} className="text-red-500"><Icon name="x" size={16}/></button>}
-                                                </div>
-                                            ))}
-                                            <button onClick={addAdvanceRow} className="text-xs text-rose-600 font-bold flex items-center gap-1 p-1">+ 新增對象</button>
-                                            <div className="text-xs text-stone-400 text-right mt-1 tabular-nums border-t border-stone-200 pt-1">
-                                                總代墊: ${splitData.advances.reduce((s,a)=>s+(parseFloat(a.amount)||0),0)} / 自付: ${Math.max(0, (parseFloat(txForm.amount)||0) - splitData.advances.reduce((s,a)=>s+(parseFloat(a.amount)||0),0))}
+
+                                            <div className="pt-2 border-t border-amber-200/80 flex items-center justify-between text-xs font-bold text-amber-900 tabular-nums">
+                                                <span>調整後整組總計</span>
+                                                <span className="text-sm font-black">
+                                                    ${safeNum(batchTotals.grandTotal)}
+                                                    {batchTotals.extraFeeSum > 0 && (
+                                                        <span className="text-[11px] font-bold text-amber-700 ml-1">
+                                                            (含追加手續費 ${safeNum(batchTotals.extraFeeSum)})
+                                                        </span>
+                                                    )}
+                                                </span>
                                             </div>
                                         </div>
+                                    )}
+                                </div>
+                            ) : (
+                                <React.Fragment>
+                                    <label className="flex items-center justify-between p-2 cursor-pointer">
+                                        <span className="text-sm font-bold text-stone-500">使用待收抵扣 (互抵)</span>
+                                        <input 
+                                            type="checkbox" 
+                                            checked={isOffset} 
+                                            onChange={e=>{ 
+                                                const checked = e.target.checked;
+                                                setIsOffset(checked); 
+                                                if(checked) { 
+                                                    setIsAdvanceSplit(false); 
+                                                    setInstallment(createDefaultInstallment()); 
+                                                } 
+                                            }} 
+                                        />
+                                    </label>
+                                    
+                                    {!isOffset && (
+                                        <React.Fragment>
+                                            <label className="flex items-center justify-between p-2 cursor-pointer">
+                                                <span className="text-sm font-bold text-stone-500">分期付款（可自訂每期與手續費）</span>
+                                                <input 
+                                                    type="checkbox" 
+                                                    checked={!!(installment && installment.enabled)} 
+                                                    onChange={e => {
+                                                        const checked = e.target.checked;
+                                                        setInstallment(prev => ({
+                                                            ...createDefaultInstallment(),
+                                                            ...(prev || {}),
+                                                            enabled: checked
+                                                        }));
+                                                        if (checked) {
+                                                            setIsAdvanceSplit(false);
+                                                        }
+                                                    }} 
+                                                />
+                                            </label>
+                                            
+                                            {installment && installment.enabled && (
+                                                <div className="p-3.5 bg-stone-50 rounded-xl space-y-3 border border-stone-200 animate-in fade-in">
+                                                    {/* 期數選擇：快速期數 + 自訂輸入 */}
+                                                    <div className="space-y-1.5">
+                                                        <div className="flex items-center justify-between">
+                                                            <span className="text-xs font-bold text-stone-500">分期期數</span>
+                                                            <div className="flex items-center gap-1.5">
+                                                                <input
+                                                                    type="number"
+                                                                    min="2"
+                                                                    max="36"
+                                                                    value={currentPeriods}
+                                                                    onChange={e => {
+                                                                        const raw = parseInt(e.target.value, 10);
+                                                                        const nextP = Number.isFinite(raw) ? Math.min(36, Math.max(2, raw)) : 3;
+                                                                        setInstallment(prev => ({
+                                                                            ...createDefaultInstallment(),
+                                                                            ...(prev || {}),
+                                                                            enabled: true,
+                                                                            periods: nextP,
+                                                                            customRows: null
+                                                                        }));
+                                                                    }}
+                                                                    className="w-16 bg-white border border-stone-300 px-2 py-1 rounded-lg font-bold text-sm text-center text-stone-800 tabular-nums outline-none focus:border-rose-400"
+                                                                />
+                                                                <span className="text-xs font-bold text-stone-500">期</span>
+                                                            </div>
+                                                        </div>
+                                                        <div className="flex gap-1.5">
+                                                            {[3, 6, 12, 18, 24].map(p => (
+                                                                <button
+                                                                    key={p}
+                                                                    type="button"
+                                                                    onClick={() => setInstallment(prev => ({
+                                                                        ...createDefaultInstallment(),
+                                                                        ...(prev || {}),
+                                                                        enabled: true,
+                                                                        periods: p,
+                                                                        customRows: null
+                                                                    }))}
+                                                                    className={`flex-1 py-1.5 rounded-lg text-xs font-bold border transition-colors tabular-nums ${
+                                                                        currentPeriods === p
+                                                                            ? 'bg-stone-800 text-white border-stone-800'
+                                                                            : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-100'
+                                                                    }`}
+                                                                >
+                                                                    {p}期
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                    </div>
+
+                                                    {/* 手續費快捷設定 */}
+                                                    <div className="space-y-2 pt-2 border-t border-stone-200/80">
+                                                        <span className="text-xs font-bold text-stone-500 block">分期手續費／利息設定</span>
+                                                        <div className="grid grid-cols-2 gap-1.5">
+                                                            {[
+                                                                { id: 'none', label: '無手續費' },
+                                                                { id: 'first', label: '首期一次收' },
+                                                                { id: 'per_period', label: '每期加收' },
+                                                                { id: 'total_even', label: '總額均分各期' }
+                                                            ].map(opt => (
+                                                                <button
+                                                                    key={opt.id}
+                                                                    type="button"
+                                                                    onClick={() => setInstallment(prev => ({
+                                                                        ...createDefaultInstallment(),
+                                                                        ...(prev || {}),
+                                                                        enabled: true,
+                                                                        feeMode: opt.id,
+                                                                        feeAmount: opt.id === 'none' ? '' : (prev?.feeAmount || ''),
+                                                                        customRows: null
+                                                                    }))}
+                                                                    className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition-colors ${
+                                                                        (installment.feeMode || 'none') === opt.id
+                                                                            ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                                                                            : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-100'
+                                                                    }`}
+                                                                >
+                                                                    {opt.label}
+                                                                </button>
+                                                            ))}
+                                                        </div>
+
+                                                        {(installment.feeMode || 'none') !== 'none' && (
+                                                            <div className="flex items-center gap-2">
+                                                                <span className="text-xs font-bold text-stone-500 shrink-0">
+                                                                    {installment.feeMode === 'first' ? '首期手續費' : installment.feeMode === 'per_period' ? '每期手續費' : '總手續費'}
+                                                                </span>
+                                                                <input
+                                                                    type="number"
+                                                                    step="any"
+                                                                    min="0"
+                                                                    placeholder="輸入金額"
+                                                                    value={installment.feeAmount || ''}
+                                                                    onChange={e => setInstallment(prev => ({
+                                                                        ...createDefaultInstallment(),
+                                                                        ...(prev || {}),
+                                                                        enabled: true,
+                                                                        feeAmount: e.target.value,
+                                                                        customRows: null
+                                                                    }))}
+                                                                    className="flex-1 p-2 bg-white border border-amber-300 rounded-lg text-sm font-bold text-amber-700 tabular-nums outline-none focus:ring-2 focus:ring-amber-100"
+                                                                />
+                                                            </div>
+                                                        )}
+
+                                                        {scheduleTotals.feeSum > 0 && (
+                                                            <div className="flex items-center justify-between gap-2 pt-1">
+                                                                <span className="text-[11px] font-bold text-stone-500 shrink-0">手續費記法</span>
+                                                                <div className="flex gap-1.5">
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => setInstallment(prev => ({ ...createDefaultInstallment(), ...(prev || {}), enabled: true, feeRecordType: 'merge' }))}
+                                                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                                                                            (installment.feeRecordType || 'merge') === 'merge'
+                                                                                ? 'bg-stone-800 text-white border-stone-800'
+                                                                                : 'bg-white text-stone-600 border-stone-200'
+                                                                        }`}
+                                                                    >
+                                                                        併入該期金額
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => setInstallment(prev => ({ ...createDefaultInstallment(), ...(prev || {}), enabled: true, feeRecordType: 'separate' }))}
+                                                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                                                                            installment.feeRecordType === 'separate'
+                                                                                ? 'bg-stone-800 text-white border-stone-800'
+                                                                                : 'bg-white text-stone-600 border-stone-200'
+                                                                        }`}
+                                                                    >
+                                                                        獨立記一筆
+                                                                    </button>
+                                                                </div>
+                                                            </div>
+                                                        )}
+                                                    </div>
+
+                                                    {/* 逐期金額明細：可直接修改每一期本金與手續費 */}
+                                                    <div className="space-y-2 pt-2 border-t border-stone-200/80">
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setShowScheduleOverride(!isScheduleOpen)}
+                                                                className="text-xs font-bold text-stone-700 flex items-center gap-1 hover:text-rose-600"
+                                                            >
+                                                                <Icon name={isScheduleOpen ? 'chevron-down' : 'chevron-right'} size={14} />
+                                                                <span>自訂各期金額 ({currentPeriods} 期)</span>
+                                                                {installment.customRows && (
+                                                                    <span className="text-[10px] bg-rose-100 text-rose-600 px-1.5 py-0.5 rounded font-bold">已自訂</span>
+                                                                )}
+                                                            </button>
+
+                                                            {installment.customRows ? (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setInstallment(prev => ({ ...createDefaultInstallment(), ...(prev || {}), enabled: true, customRows: null }))}
+                                                                    className="text-[11px] font-bold text-rose-600 hover:underline shrink-0"
+                                                                >
+                                                                    重算均分
+                                                                </button>
+                                                            ) : (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setInstallment(prev => ({
+                                                                        ...createDefaultInstallment(),
+                                                                        ...(prev || {}),
+                                                                        enabled: true,
+                                                                        remainderOn: prev?.remainderOn === 'last' ? 'first' : 'last',
+                                                                        customRows: null
+                                                                    }))}
+                                                                    className="text-[11px] font-bold text-stone-500 bg-white border border-stone-200 px-2 py-0.5 rounded-md hover:bg-stone-100 shrink-0"
+                                                                >
+                                                                    {installment.remainderOn === 'last' ? '餘數放末期' : '餘數放首期'}
+                                                                </button>
+                                                            )}
+                                                        </div>
+
+                                                        {isScheduleOpen && (
+                                                            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                                                                {activeScheduleRows.map((row, idx) => {
+                                                                    const pVal = Math.max(0, parseFloat(row.principal) || 0);
+                                                                    const fVal = Math.max(0, parseFloat(row.fee) || 0);
+                                                                    const rowDate = addMonths(txForm.date || getLocalToday(), idx);
+                                                                    return (
+                                                                        <div key={idx} className="bg-white p-2.5 rounded-lg border border-stone-200/80 space-y-1.5">
+                                                                            <div className="flex items-center justify-between text-[11px] font-bold tabular-nums">
+                                                                                <span className="text-stone-600">
+                                                                                    第 {idx + 1} 期 <span className="text-stone-400 font-normal ml-1">{rowDate}</span>
+                                                                                </span>
+                                                                                <span className="text-stone-800">
+                                                                                    小計 ${safeNum(parseFloat((pVal + fVal).toFixed(2)))}
+                                                                                </span>
+                                                                            </div>
+                                                                            <div className="grid grid-cols-2 gap-2">
+                                                                                <div className="relative">
+                                                                                    <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-stone-400">本金</span>
+                                                                                    <input
+                                                                                        type="number"
+                                                                                        step="any"
+                                                                                        min="0"
+                                                                                        placeholder="0"
+                                                                                        value={row.principal}
+                                                                                        onChange={e => updateInstallmentRow(idx, 'principal', e.target.value)}
+                                                                                        className="w-full pl-10 pr-2 py-1.5 bg-stone-50 border border-stone-200 rounded-md text-xs font-bold text-right text-stone-800 tabular-nums outline-none focus:border-rose-400"
+                                                                                    />
+                                                                                </div>
+                                                                                <div className="relative">
+                                                                                    <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-amber-500">手續費</span>
+                                                                                    <input
+                                                                                        type="number"
+                                                                                        step="any"
+                                                                                        min="0"
+                                                                                        placeholder="0"
+                                                                                        value={row.fee}
+                                                                                        onChange={e => updateInstallmentRow(idx, 'fee', e.target.value)}
+                                                                                        className="w-full pl-12 pr-2 py-1.5 bg-stone-50 border border-stone-200 rounded-md text-xs font-bold text-right text-amber-700 tabular-nums outline-none focus:border-amber-400"
+                                                                                    />
+                                                                                </div>
+                                                                            </div>
+                                                                        </div>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        )}
+
+                                                        {/* 分期總計與原價差額檢核 */}
+                                                        <div className="pt-2 border-t border-stone-200/80 flex flex-col gap-1 text-xs tabular-nums">
+                                                            <div className="flex items-center justify-between font-bold text-stone-700">
+                                                                <span>
+                                                                    本金 ${safeNum(scheduleTotals.principalSum)}
+                                                                    {scheduleTotals.feeSum > 0 && (
+                                                                        <span className="text-amber-600"> + 手續費 ${safeNum(scheduleTotals.feeSum)}</span>
+                                                                    )}
+                                                                </span>
+                                                                <span className="text-stone-900 font-black">
+                                                                    總計 ${safeNum(scheduleTotals.grandTotal)}
+                                                                </span>
+                                                            </div>
+                                                            {parsedTopAmt > 0 && Math.abs(scheduleTotals.principalSum - parsedTopAmt) >= 0.01 && (
+                                                                <div className="text-[11px] font-bold text-amber-600 text-right">
+                                                                    註：各期本金合計與上方輸入金額相差 {scheduleTotals.principalSum - parsedTopAmt > 0 ? '+' : ''}${safeNum(parseFloat((scheduleTotals.principalSum - parsedTopAmt).toFixed(2)))}（將以各期實際設定存檔）
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            <label className="flex items-center justify-between p-2 cursor-pointer">
+                                                <span className="text-sm font-bold text-stone-500">代墊款 (多人)</span>
+                                                <input 
+                                                    type="checkbox" 
+                                                    checked={isAdvanceSplit} 
+                                                    onChange={e => {
+                                                        const checked = e.target.checked;
+                                                        setIsAdvanceSplit(checked);
+                                                        if (checked) {
+                                                            setInstallment(createDefaultInstallment());
+                                                        }
+                                                    }} 
+                                                />
+                                            </label>
+                                            
+                                            {isAdvanceSplit && (
+                                                <div className="p-2.5 bg-stone-50 rounded-xl border border-stone-200/80 space-y-2">
+                                                    {recentDebtors.length > 0 && onPickRecentDebtor && (
+                                                        <div className="space-y-1">
+                                                            <span className="text-[10px] font-bold text-stone-400 block">近期常用對象（點選帶入）</span>
+                                                            <div className="flex flex-wrap gap-1.5">
+                                                                {recentDebtors.map(name => {
+                                                                    const isPicked = splitData.advances.some(a => String(a.debtor || '').trim() === name);
+                                                                    return (
+                                                                        <button
+                                                                            key={name}
+                                                                            type="button"
+                                                                            onClick={() => onPickRecentDebtor(name)}
+                                                                            className={`px-2.5 py-1 rounded-full text-xs font-bold border transition-colors ${isPicked ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-stone-600 border-stone-200 hover:border-indigo-300 hover:text-indigo-600'}`}
+                                                                        >
+                                                                            {name}
+                                                                        </button>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        </div>
+                                                    )}
+                                                    {splitData.advances.map((adv, idx) => (
+                                                        <div key={idx} className="flex gap-2">
+                                                            <input placeholder="對象" className="bg-white border border-stone-200 p-2 rounded-lg w-1/2 text-sm" value={adv.debtor} onChange={e=>updateAdvanceRow(idx, 'debtor', e.target.value)} />
+                                                            <input type="number" placeholder="金額" className="bg-white border border-stone-200 p-2 rounded-lg w-1/3 text-sm tabular-nums" value={adv.amount} onChange={e=>updateAdvanceRow(idx, 'amount', e.target.value)} />
+                                                            {splitData.advances.length > 1 && <button onClick={()=>removeAdvanceRow(idx)} className="text-red-500"><Icon name="x" size={16}/></button>}
+                                                        </div>
+                                                    ))}
+                                                    <button onClick={addAdvanceRow} className="text-xs text-rose-600 font-bold flex items-center gap-1 p-1">+ 新增對象</button>
+                                                    <div className="text-xs text-stone-400 text-right mt-1 tabular-nums border-t border-stone-200 pt-1">
+                                                        總代墊: ${splitData.advances.reduce((s,a)=>s+(parseFloat(a.amount)||0),0)} / 自付: ${Math.max(0, (parseFloat(txForm.amount)||0) - splitData.advances.reduce((s,a)=>s+(parseFloat(a.amount)||0),0))}
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </React.Fragment>
                                     )}
                                 </React.Fragment>
                             )}
@@ -875,7 +1341,17 @@ export const TransactionModal = ({
                 
                 <div className="sticky bottom-0 bg-white pt-3 pb-1 -mx-6 px-6 mt-6 border-t border-stone-100 flex gap-2">
                     <button onClick={()=>setModal(null)} className="flex-1 bg-stone-100 py-3 rounded-xl font-bold text-stone-500">取消</button>
-                    <button onClick={handleTxSave} className="flex-1 bg-rose-500 text-white py-3 rounded-xl font-bold shadow-lg shadow-rose-200">儲存</button>
+                    {isEditingInstallmentGroup && isBatchEditingGroup ? (
+                        <button
+                            type="button"
+                            onClick={() => onSaveInstallmentGroup(batchRows, batchFeeRecordType)}
+                            className="flex-1 bg-amber-500 hover:bg-amber-600 text-white py-3 rounded-xl font-bold shadow-lg shadow-amber-200 transition-colors"
+                        >
+                            儲存整組分期 ({batchRows.length} 筆)
+                        </button>
+                    ) : (
+                        <button onClick={handleTxSave} className="flex-1 bg-rose-500 text-white py-3 rounded-xl font-bold shadow-lg shadow-rose-200">儲存</button>
+                    )}
                 </div>
             </div>
         </div>

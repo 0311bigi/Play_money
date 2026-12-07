@@ -622,8 +622,70 @@ export const compareTransactionsAsc = (a, b) => {
     return String(a?.id || '').localeCompare(String(b?.id || ''));
 };
 
-// 判斷是否為分期交易（依備註 (x/y期) 格式）
-export const isInstallmentTx = (tx) => /\(\d+\/\d+期\)/.test(String(tx?.note || ''));
+// 預設分期付款表單狀態
+export const createDefaultInstallment = () => ({
+    enabled: false,
+    periods: 3,
+    feeMode: 'none',          // 'none' | 'first' | 'per_period' | 'total_even'
+    feeAmount: '',
+    feeRecordType: 'merge',   // 'merge' (併入該期金額) | 'separate' (手續費獨立一筆支出)
+    remainderOn: 'first',     // 'first' | 'last'
+    customRows: null          // null 表示自動計算；編輯後為 [{ principal, fee }, ...]
+});
+
+// 依總金額、期數、手續費規則與餘數歸屬，產生預設各期本金與手續費陣列
+export const buildInstallmentSchedule = ({
+    totalAmount = 0,
+    periods = 3,
+    feeMode = 'none',
+    feeAmount = 0,
+    remainderOn = 'first'
+} = {}) => {
+    const p = Math.min(36, Math.max(2, parseInt(periods, 10) || 3));
+    const amt = Math.max(0, parseFloat(totalAmount) || 0);
+    const feeVal = Math.max(0, parseFloat(feeAmount) || 0);
+    const putRemOnLast = remainderOn === 'last';
+
+    const splitValue = (val) => {
+        if (val <= 0) return Array(p).fill(0);
+        const isWhole = Math.abs(val - Math.round(val)) < 1e-6;
+        if (isWhole) {
+            const intVal = Math.round(val);
+            const base = Math.floor(intVal / p);
+            const rem = intVal - base * p;
+            return Array.from({ length: p }, (_, i) => {
+                if (putRemOnLast) return i === p - 1 ? base + rem : base;
+                return i === 0 ? base + rem : base;
+            });
+        }
+        const base = Math.floor((val / p) * 100) / 100;
+        const rem = parseFloat((val - base * p).toFixed(2));
+        return Array.from({ length: p }, (_, i) => {
+            if (putRemOnLast) return i === p - 1 ? parseFloat((base + rem).toFixed(2)) : base;
+            return i === 0 ? parseFloat((base + rem).toFixed(2)) : base;
+        });
+    };
+
+    const principals = splitValue(amt);
+    let fees = Array(p).fill(0);
+    if (feeVal > 0) {
+        if (feeMode === 'first') {
+            fees = Array.from({ length: p }, (_, i) => (i === 0 ? parseFloat(feeVal.toFixed(2)) : 0));
+        } else if (feeMode === 'per_period') {
+            fees = Array(p).fill(parseFloat(feeVal.toFixed(2)));
+        } else if (feeMode === 'total_even') {
+            fees = splitValue(feeVal);
+        }
+    }
+
+    return Array.from({ length: p }, (_, i) => ({
+        principal: principals[i],
+        fee: fees[i]
+    }));
+};
+
+// 判斷是否為分期交易（支援新欄位 installmentGroupId 與備註 (x/y期) 格式）
+export const isInstallmentTx = (tx) => Boolean(tx?.installmentGroupId) || /\(\d+\/\d+期\)/.test(String(tx?.note || ''));
 
 // 計算單張信用卡的精準帳務拆分（A口徑：以 todayStr 為基準）
 // 輸出：{ lastClosingDateStr, billedUnpaid, unbilledCurrent, futureInstallments, scheduledPayments, asOfTodayBalance }

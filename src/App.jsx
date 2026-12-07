@@ -20,7 +20,7 @@ import { AnalysisTab } from './pages/AnalysisTab';
 import { AssetsTab } from './pages/AssetsTab';
 import { HomeTab } from './pages/HomeTab';
 import { AccountDetailPage } from './pages/AccountDetailPage';
-import { getLocalToday, getLocalMonth, addMonths, safeNum, fetchLiveExchangeRates, fetchLatestStockQuotes, normalizeHoldings, calcHoldingsMarketValue, applyStockTradeToHoldings, revertStockTradeFromHoldings, decomposeSettlementLegs, evaluateAmountExpression, parseInstallmentNote, findRelatedInstallmentTxs } from './utils';
+import { getLocalToday, getLocalMonth, addMonths, safeNum, fetchLiveExchangeRates, fetchLatestStockQuotes, normalizeHoldings, calcHoldingsMarketValue, applyStockTradeToHoldings, revertStockTradeFromHoldings, decomposeSettlementLegs, evaluateAmountExpression, parseInstallmentNote, findRelatedInstallmentTxs, createDefaultInstallment, buildInstallmentSchedule } from './utils';
 import { exportTransactionsToExcel, parseImportedExcelRows } from './utils/excelIO';
 
 function App() {
@@ -76,7 +76,7 @@ function App() {
         { direction: 'in', accountId: '', amount: '' },
         { direction: 'out', accountId: '', amount: '' }
     ]);
-    const [installment, setInstallment] = useState({ enabled:false, periods:3 });
+    const [installment, setInstallment] = useState(() => createDefaultInstallment());
     const [settleToAccount, setSettleToAccount] = useState('');
     const [settleDate, setSettleDate] = useState(getLocalToday());
     const [newMarketValue, setNewMarketValue] = useState('');
@@ -596,8 +596,41 @@ function App() {
         }
 
         const finalAmtStr = evaluateAmountExpression(txForm.amount);
-        const amt = parseFloat(finalAmtStr);
-        if (!amt) { alert('請輸入金額或完成計算'); return; }
+        let amt = parseFloat(finalAmtStr);
+
+        // 若勾選分期且使用者已於各期明細自行填寫金額，即使上方總額空白亦依各期本金總和計算
+        const isInstallmentMode = txForm.type === 'expense' && installment && installment.enabled;
+        let resolvedInstallmentRows = null;
+        if (isInstallmentMode) {
+            const p = Math.min(36, Math.max(2, parseInt(installment.periods, 10) || 3));
+            if (Array.isArray(installment.customRows) && installment.customRows.length === p) {
+                resolvedInstallmentRows = installment.customRows.map(r => ({
+                    principal: parseFloat((Math.max(0, parseFloat(r.principal) || 0)).toFixed(2)),
+                    fee: parseFloat((Math.max(0, parseFloat(r.fee) || 0)).toFixed(2))
+                }));
+                if (!Number.isFinite(amt) || amt <= 0) {
+                    amt = parseFloat(resolvedInstallmentRows.reduce((s, r) => s + r.principal + r.fee, 0).toFixed(2));
+                }
+            } else if (Number.isFinite(amt) && amt > 0) {
+                resolvedInstallmentRows = buildInstallmentSchedule({
+                    totalAmount: amt,
+                    periods: p,
+                    feeMode: installment.feeMode || 'none',
+                    feeAmount: installment.feeAmount || 0,
+                    remainderOn: installment.remainderOn || 'first'
+                });
+            }
+
+            if (resolvedInstallmentRows) {
+                const invalidIdx = resolvedInstallmentRows.findIndex(r => (r.principal + r.fee) <= 0);
+                if (invalidIdx !== -1) {
+                    alert(`第 ${invalidIdx + 1} 期的本金與手續費合計必須大於 0`);
+                    return;
+                }
+            }
+        }
+
+        if (!Number.isFinite(amt) || amt <= 0) { alert('請輸入金額或完成計算'); return; }
 
         if (txForm.type === 'transfer') {
             if (!txForm.accountId || !txForm.toAccountId) { alert('請選擇轉出與轉入帳戶'); return; }
@@ -643,7 +676,7 @@ function App() {
 
         setModal(null);
         setEditingTx(null);
-        setInstallment({ enabled: false, periods: 3 });
+        setInstallment(createDefaultInstallment());
         setIsAdvanceSplit(false);
         setStockForm({ enabled: false, symbol: '', shares: '' });
         setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
@@ -665,11 +698,11 @@ function App() {
             const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
             const txCol = fbRef.current.collection(userRef, 'transactions');
 
-            // 💡 修正處：只要是「支出」且勾選了「分期付款」（不管是全新新增或是修改既有交易）
-            if (txForm.type === 'expense' && currentInstallment && currentInstallment.enabled) {
-                const p = parseInt(currentInstallment.periods) || 3;
-                const per = Math.floor(amt / p);
-                const firstPer = amt - (per * (p - 1));
+            // 💡 只要是「支出」且勾選了「分期付款」（支援自訂每期本金、手續費與記法）
+            if (isInstallmentMode && resolvedInstallmentRows && resolvedInstallmentRows.length >= 2) {
+                const p = resolvedInstallmentRows.length;
+                const feeRecordType = currentInstallment.feeRecordType === 'separate' ? 'separate' : 'merge';
+                const cleanBaseNote = String(txForm.note || '').trim();
                 const batch = fbRef.current.writeBatch(dbRef.current);
                 const nowTime = new Date().getTime();
                 const installmentGroupId = `inst_${nowTime}_${Math.random().toString(36).slice(2, 7)}`;
@@ -680,19 +713,58 @@ function App() {
                 }
 
                 for (let i = 0; i < p; i++) {
-                    const newDocRef = fbRef.current.doc(txCol);
-                    const itemData = JSON.parse(JSON.stringify({
-                        ...base,
-                        amount: (i === 0 ? firstPer : per),
-                        date: addMonths(txForm.date, i),
-                        note: `${txForm.note ? txForm.note + ' ' : ''}(${i + 1}/${p}期)`,
-                        installmentGroupId,
-                        installmentIndex: i + 1,
-                        installmentTotal: p,
-                        createdAt: new Date(nowTime + i * 200).toISOString()
-                    }));
-                    delete itemData.id;
-                    batch.set(newDocRef, itemData);
+                    const { principal, fee } = resolvedInstallmentRows[i];
+                    const periodDate = addMonths(txForm.date, i);
+
+                    if (feeRecordType === 'separate' && fee > 0) {
+                        if (principal > 0) {
+                            const principalDocRef = fbRef.current.doc(txCol);
+                            const principalData = JSON.parse(JSON.stringify({
+                                ...base,
+                                amount: principal,
+                                date: periodDate,
+                                note: `${cleanBaseNote ? cleanBaseNote + ' ' : ''}(${i + 1}/${p}期)`,
+                                installmentGroupId,
+                                installmentIndex: i + 1,
+                                installmentTotal: p,
+                                createdAt: new Date(nowTime + i * 200).toISOString()
+                            }));
+                            delete principalData.id;
+                            batch.set(principalDocRef, principalData);
+                        }
+
+                        const feeDocRef = fbRef.current.doc(txCol);
+                        const feeData = JSON.parse(JSON.stringify({
+                            ...base,
+                            amount: fee,
+                            date: periodDate,
+                            note: `${cleanBaseNote ? cleanBaseNote + ' ' : ''}分期手續費 (${i + 1}/${p}期)`,
+                            installmentGroupId,
+                            installmentIndex: i + 1,
+                            installmentTotal: p,
+                            isInstallmentFee: true,
+                            createdAt: new Date(nowTime + i * 200 + 50).toISOString()
+                        }));
+                        delete feeData.id;
+                        batch.set(feeDocRef, feeData);
+                    } else {
+                        const periodTotal = parseFloat((principal + fee).toFixed(2));
+                        const feeTag = fee > 0 ? `含手續費$${safeNum(fee)} ` : '';
+                        const newDocRef = fbRef.current.doc(txCol);
+                        const itemData = JSON.parse(JSON.stringify({
+                            ...base,
+                            amount: periodTotal,
+                            ...(fee > 0 ? { installmentPrincipal: principal, installmentFee: fee } : {}),
+                            date: periodDate,
+                            note: `${cleanBaseNote ? cleanBaseNote + ' ' : ''}${feeTag}(${i + 1}/${p}期)`,
+                            installmentGroupId,
+                            installmentIndex: i + 1,
+                            installmentTotal: p,
+                            createdAt: new Date(nowTime + i * 200).toISOString()
+                        }));
+                        delete itemData.id;
+                        batch.set(newDocRef, itemData);
+                    }
                 }
 
                 await batch.commit();
@@ -975,6 +1047,108 @@ function App() {
         }
     };
 
+    // 編輯既有分期交易時，找出同組所有分期以便一次核對／修改各期金額與手續費
+    const relatedInstallmentTxsForModal = useMemo(() => {
+        if (!editingTx || editingTx.type !== 'expense') return [];
+        const related = findRelatedInstallmentTxs(editingTx, transactions);
+        return related.length > 1 ? related : [];
+    }, [editingTx, transactions]);
+
+    // 批次更新整組分期的各期金額、日期與追加手續費（原地更新，保留已對帳勾選狀態）
+    const handleSaveInstallmentGroup = async (batchRows, feeRecordType = 'merge') => {
+        if (!user || !Array.isArray(batchRows) || batchRows.length === 0) return;
+
+        for (let i = 0; i < batchRows.length; i++) {
+            const r = batchRows[i];
+            const amtVal = parseFloat(r.amount);
+            const feeVal = Math.max(0, parseFloat(r.extraFee) || 0);
+            if (!r.date) {
+                alert(`請填寫第 ${i + 1} 期的日期`);
+                return;
+            }
+            if (!Number.isFinite(amtVal) || (amtVal + feeVal) <= 0 || amtVal < 0) {
+                alert(`第 ${i + 1} 期金額無效，請輸入大於 0 的數字`);
+                return;
+            }
+        }
+
+        const nowTime = Date.now();
+        const sharedGroupId =
+            editingTx?.installmentGroupId ||
+            relatedInstallmentTxsForModal.find(t => t.installmentGroupId)?.installmentGroupId ||
+            `inst_${nowTime}_${Math.random().toString(36).slice(2, 7)}`;
+
+        setModal(null);
+        setEditingTx(null);
+        setInstallment(createDefaultInstallment());
+
+        try {
+            const userRef = fbRef.current.doc(dbRef.current, 'artifacts', appId, 'users', user.uid);
+            const txCol = fbRef.current.collection(userRef, 'transactions');
+            const batch = fbRef.current.writeBatch(dbRef.current);
+
+            batchRows.forEach((row, idx) => {
+                const origTx = transactions.find(t => t.id === row.id);
+                if (!origTx) return;
+
+                const rowAmt = parseFloat((Math.max(0, parseFloat(row.amount) || 0)).toFixed(2));
+                const extraFee = parseFloat((Math.max(0, parseFloat(row.extraFee) || 0)).toFixed(2));
+                const parsedNote = parseInstallmentNote(origTx.note);
+                const periodIdx = origTx.installmentIndex || parsedNote?.index || (idx + 1);
+                const periodTotal = origTx.installmentTotal || parsedNote?.total || batchRows.length;
+
+                if (extraFee > 0 && feeRecordType === 'separate') {
+                    batch.update(fbRef.current.doc(userRef, 'transactions', row.id), {
+                        amount: rowAmt,
+                        date: row.date,
+                        installmentGroupId: sharedGroupId
+                    });
+
+                    const cleanBase = parsedNote ? parsedNote.baseNote : String(origTx.note || '').trim();
+                    const feeDocRef = fbRef.current.doc(txCol);
+                    const feePayload = JSON.parse(JSON.stringify({
+                        type: 'expense',
+                        amount: extraFee,
+                        category: origTx.category || '未分類',
+                        subCategory: origTx.subCategory || '',
+                        accountId: origTx.accountId,
+                        date: row.date,
+                        bookId: 'main',
+                        exchangeRate: origTx.exchangeRate || 1,
+                        note: `${cleanBase ? cleanBase + ' ' : ''}分期手續費 (${periodIdx}/${periodTotal}期)`,
+                        installmentGroupId: sharedGroupId,
+                        installmentIndex: periodIdx,
+                        installmentTotal: periodTotal,
+                        isInstallmentFee: true,
+                        createdAt: new Date(nowTime + idx * 100).toISOString()
+                    }));
+                    batch.set(feeDocRef, feePayload);
+                } else {
+                    const finalAmt = parseFloat((rowAmt + extraFee).toFixed(2));
+                    const updateData = {
+                        amount: finalAmt,
+                        date: row.date,
+                        installmentGroupId: sharedGroupId
+                    };
+                    if (extraFee > 0) {
+                        const baseClean = (parsedNote ? parsedNote.baseNote : String(origTx.note || '').trim())
+                            .replace(/\s*含手續費\$[0-9,.]+/g, '')
+                            .trim();
+                        updateData.note = `${baseClean ? baseClean + ' ' : ''}含手續費$${safeNum(extraFee)} (${periodIdx}/${periodTotal}期)`;
+                        updateData.installmentPrincipal = rowAmt;
+                        updateData.installmentFee = extraFee;
+                    }
+                    batch.update(fbRef.current.doc(userRef, 'transactions', row.id), updateData);
+                }
+            });
+
+            await batch.commit();
+        } catch (err) {
+            console.error('批次更新分期失敗:', err);
+            alert('更新分期失敗：' + (err?.message || '請稍後再試'));
+        }
+    };
+
     // 近期常用代墊對象清單（去重、依最近交易排序，最多取 10 位）
     const recentDebtors = useMemo(() => {
         const seen = new Set();
@@ -1030,7 +1204,7 @@ function App() {
         setSplitData({ advances: [{ debtor: '', amount: '' }] });
         setStockForm({ enabled: false, symbol: '', shares: '' });
         setRedeemSplit({ enabled: false, principalAmount: '', profitCategory: '', lossCategory: '' });
-        setInstallment({ enabled: false, periods: 3 });
+        setInstallment(createDefaultInstallment());
         setModal('tx');
     };
 
@@ -1477,7 +1651,7 @@ function App() {
                 { direction: 'in', accountId: '', amount: '' },
                 { direction: 'out', accountId: '', amount: '' }
             ]);
-            setInstallment({ enabled: false, periods: 3 });
+            setInstallment(createDefaultInstallment());
         } else {
             setEditingTx(null);
             setTxForm({
@@ -1502,7 +1676,7 @@ function App() {
                 { direction: 'in', accountId: '', amount: '' },
                 { direction: 'out', accountId: '', amount: '' }
             ]);
-            setInstallment({ enabled: false, periods: 3 });
+            setInstallment(createDefaultInstallment());
         }
         setModal('tx');
     };
@@ -1792,10 +1966,13 @@ function App() {
 
             {modal === 'tx' && (
                 <TransactionModal
+                    key={editingTx?.id || 'new'}
                     txForm={txForm} setTxForm={setTxForm} editingTx={editingTx}
                     categories={categories} accounts={accounts} exchangeRates={exchangeRates} stats={stats}
                     isOffset={isOffset} setIsOffset={setIsOffset} offsetTargetId={offsetTargetId} setOffsetTargetId={setOffsetTargetId}
                     installment={installment} setInstallment={setInstallment}
+                    relatedInstallmentTxs={relatedInstallmentTxsForModal}
+                    onSaveInstallmentGroup={handleSaveInstallmentGroup}
                     isAdvanceSplit={isAdvanceSplit} setIsAdvanceSplit={setIsAdvanceSplit} splitData={splitData}
                     recentDebtors={recentDebtors} onPickRecentDebtor={handlePickRecentDebtor}
                     stockForm={stockForm} setStockForm={setStockForm}
