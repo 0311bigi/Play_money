@@ -5,6 +5,7 @@ import { getDayOfWeek, safeNum, maskAmt } from '../utils';
 export const TransactionList = ({
     accountDetailData,
     isReconcileMode,
+    onlyUnreconciled = false,
     openTxModal,
     toggleReconcile,
     getCategoryIcon,
@@ -13,14 +14,27 @@ export const TransactionList = ({
     isPrivacyMode
 }) => {
     const fmt = (val) => maskAmt(val, isPrivacyMode);
+    const hasAnyTx = Boolean(accountDetailData && accountDetailData.displayList && accountDetailData.displayList.length > 0);
+    const filteredGroups = onlyUnreconciled
+        ? (accountDetailData?.groupedList || [])
+            .map(g => ({ ...g, txs: g.txs.filter(tx => !tx.isReconciled) }))
+            .filter(g => g.txs.length > 0)
+        : (accountDetailData?.groupedList || []);
+
     return (
         <div className="space-y-2">
-            <h3 className="text-xs font-bold text-stone-400 uppercase ml-1 mt-4">交易明細 (含餘額)</h3>
-            {(!accountDetailData || !accountDetailData.displayList || accountDetailData.displayList.length === 0) ? (
+            <h3 className="text-xs font-bold text-stone-400 uppercase ml-1 mt-4">
+                交易明細 (含餘額){onlyUnreconciled ? ' · 僅顯示未對帳' : ''}
+            </h3>
+            {!hasAnyTx ? (
                 <div className="text-center py-10 text-stone-400 text-sm">本月無交易</div>
+            ) : filteredGroups.length === 0 ? (
+                <div className="text-center py-10 bg-emerald-50/60 border border-emerald-100 rounded-xl text-emerald-700 font-bold text-sm">
+                    🎉 本期所有交易皆已核對完成！
+                </div>
             ) : (
                 <React.Fragment>
-                    {accountDetailData.groupedList.map(group => (
+                    {filteredGroups.map(group => (
                         <div key={group.date} className="mb-4">
                             <div className="flex items-center gap-2 mb-2 px-1">
                                 <span className="text-xs font-bold text-stone-500 bg-stone-200 px-2 py-1 rounded-md tabular-nums">{group.date}</span>
@@ -28,7 +42,7 @@ export const TransactionList = ({
                             </div>
                             <div className="bg-white rounded-xl shadow-sm border border-stone-100 overflow-hidden">
                                 {group.txs.map((tx, idx) => (
-                                    <div key={tx.id} onClick={() => openTxModal(tx.type, tx)} className={`p-3 flex justify-between items-center cursor-pointer hover:bg-stone-50 group ${idx !== group.txs.length - 1 ? 'border-b border-stone-100' : ''} ${tx.isFuture ? 'bg-amber-50/30 opacity-80' : ''}`}>
+                                    <div key={tx.id} onClick={() => openTxModal(tx.type, tx)} className={`p-3 flex justify-between items-center cursor-pointer hover:bg-stone-50 group ${idx !== group.txs.length - 1 ? 'border-b border-stone-100' : ''} ${tx.isFuture ? 'bg-amber-50/30 opacity-80' : isReconcileMode && tx.isReconciled ? 'bg-emerald-50/30' : ''}`}>
                                         <div className="flex items-center gap-3 overflow-hidden min-w-0">
                                             {isReconcileMode && (
                                                 <div onClick={(e) => { e.stopPropagation(); toggleReconcile(tx.id, tx.isReconciled, e); }} className={`shrink-0 w-6 h-6 rounded-full border-2 flex items-center justify-center transition-colors cursor-pointer hover:scale-110 active:scale-95 ${tx.isReconciled ? 'bg-emerald-500 border-emerald-500 text-white' : 'border-stone-300 text-transparent hover:border-emerald-400'}`}>

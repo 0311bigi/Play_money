@@ -1637,8 +1637,10 @@ function App() {
         );
     }
 
+    const unsettledDebtCount = transactions.filter(t => t.type === 'advance' && (stats.advanceMap?.[t.id]?.remaining || 0) > 1).length;
+
     return (
-        <div className="min-h-screen pb-24 max-w-xl mx-auto bg-stone-50 relative">
+        <div className={`min-h-screen pb-24 mx-auto bg-stone-50 relative ${viewingAccount ? 'max-w-2xl' : 'max-w-xl'}`}>
             {viewingAccount ? (
                 <AccountDetailPage
                     viewingAccount={viewingAccount}
@@ -1775,7 +1777,7 @@ function App() {
                     <nav className="fixed bottom-0 w-full bg-white border-t border-stone-200 px-6 py-3 flex justify-between z-[100] pb-safe max-w-xl mx-auto left-0 right-0 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)]">
                         <NavBtn icon={<Icon name="home"/>} label="帳本" active={activeTab==='home'} onClick={()=>setActiveTab('home')}/>
                         <NavBtn icon={<Icon name="pie-chart"/>} label="分析" active={activeTab==='analysis'} onClick={()=>setActiveTab('analysis')}/>
-                        <NavBtn icon={<Icon name="credit-card"/>} label="待收" active={activeTab==='debts'} onClick={()=>setActiveTab('debts')}/>
+                        <NavBtn icon={<Icon name="credit-card"/>} label="待收" badge={unsettledDebtCount} active={activeTab==='debts'} onClick={()=>setActiveTab('debts')}/>
                         <NavBtn icon={<Icon name="landmark"/>} label="帳戶" active={activeTab==='assets'} onClick={()=>setActiveTab('assets')}/>
                         <NavBtn icon={<Icon name="settings"/>} label="設定" active={activeTab==='settings'} onClick={()=>setActiveTab('settings')}/>
                     </nav>

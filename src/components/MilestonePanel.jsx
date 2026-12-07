@@ -130,35 +130,47 @@ export const MilestonePanel = ({
         // 時間進度對決：按上一桶的速度，今天理論上應該跑了幾 %？
         let paceStatus = null;
         if (elapsedDays !== null && benchmarkDays && benchmarkDays > 0) {
-            const expectedPct = Math.min(100, (elapsedDays / benchmarkDays) * 100);
-            const expectedAmt = (expectedPct / 100) * BUCKET_SIZE;
-            const deltaPct = bucketPct - expectedPct;
-            const aheadDays = Math.round((deltaPct / 100) * benchmarkDays);
-            const daysLeftForRecord = benchmarkDays - elapsedDays;
-
-            if (deltaPct >= 2) {
+            if (elapsedDays > benchmarkDays) {
                 paceStatus = {
-                    type: 'ahead',
-                    expectedPct,
-                    expectedAmt,
-                    aheadDays,
-                    daysLeftForRecord
-                };
-            } else if (deltaPct <= -2) {
-                paceStatus = {
-                    type: 'behind',
-                    expectedPct,
-                    expectedAmt,
-                    behindDays: Math.abs(aheadDays),
-                    daysLeftForRecord
+                    type: 'overtime',
+                    expectedPct: 100,
+                    expectedAmt: BUCKET_SIZE,
+                    elapsedDays,
+                    benchmarkDays,
+                    overDays: elapsedDays - benchmarkDays,
+                    daysLeftForRecord: benchmarkDays - elapsedDays
                 };
             } else {
-                paceStatus = {
-                    type: 'ontrack',
-                    expectedPct,
-                    expectedAmt,
-                    daysLeftForRecord
-                };
+                const expectedPct = Math.min(100, (elapsedDays / benchmarkDays) * 100);
+                const expectedAmt = (expectedPct / 100) * BUCKET_SIZE;
+                const deltaPct = bucketPct - expectedPct;
+                const aheadDays = Math.round((deltaPct / 100) * benchmarkDays);
+                const daysLeftForRecord = benchmarkDays - elapsedDays;
+
+                if (deltaPct >= 2) {
+                    paceStatus = {
+                        type: 'ahead',
+                        expectedPct,
+                        expectedAmt,
+                        aheadDays,
+                        daysLeftForRecord
+                    };
+                } else if (deltaPct <= -2) {
+                    paceStatus = {
+                        type: 'behind',
+                        expectedPct,
+                        expectedAmt,
+                        behindDays: Math.abs(aheadDays),
+                        daysLeftForRecord
+                    };
+                } else {
+                    paceStatus = {
+                        type: 'ontrack',
+                        expectedPct,
+                        expectedAmt,
+                        daysLeftForRecord
+                    };
+                }
             }
         }
 
@@ -248,11 +260,11 @@ export const MilestonePanel = ({
                         <span className="text-base leading-none">🏆</span>
                         百萬里程碑
                     </h3>
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${rank.style}`}>
+                    <span className={`text-xs font-bold px-2.5 py-0.5 rounded-full border ${rank.style}`}>
                         {rank.badge} {rank.title}
                     </span>
                 </div>
-                <button type="button" className="text-stone-400 flex items-center gap-1 text-xs font-bold hover:text-stone-600 transition-colors shrink-0">
+                <button type="button" className="text-stone-500 flex items-center gap-1 text-xs font-bold hover:text-stone-700 transition-colors shrink-0">
                     {isExpanded ? '收起戰績' : `展開戰績 (${currentLevel} 桶)`}
                     <Icon name={isExpanded ? 'chevron-up' : 'chevron-down'} size={16} />
                 </button>
@@ -266,7 +278,7 @@ export const MilestonePanel = ({
                         return (
                             <div
                                 key={m.level}
-                                className={`shrink-0 px-2.5 py-1.5 rounded-xl border flex items-center gap-1 text-xs font-black tabular-nums ${isFastest ? 'bg-gradient-to-br from-amber-400 to-orange-500 text-white border-amber-400 shadow-sm' : 'bg-gradient-to-br from-amber-50 to-yellow-50 text-amber-700 border-amber-200'}`}
+                                className={`shrink-0 px-3 py-1.5 rounded-xl border flex items-center gap-1 text-xs font-black tabular-nums ${isFastest ? 'bg-gradient-to-br from-amber-400 to-orange-500 text-white border-amber-400 shadow-sm' : 'bg-gradient-to-br from-amber-50 to-yellow-50 text-amber-700 border-amber-200'}`}
                                 title={`${m.title}（${m.date || '已達成'}${m.daysTaken ? `｜${m.daysTaken} 天` : ''}）`}
                             >
                                 <span>{isFastest ? '⚡' : '🪙'}</span>
@@ -275,12 +287,12 @@ export const MilestonePanel = ({
                         );
                     })}
                     <div
-                        className="shrink-0 px-2.5 py-1.5 rounded-xl border border-dashed border-rose-300 bg-rose-50/50 text-rose-500 flex items-center gap-1 text-xs font-black tabular-nums"
+                        className="shrink-0 px-3 py-1.5 rounded-xl border border-dashed border-rose-300 bg-rose-50/50 text-rose-500 flex items-center gap-1 text-xs font-black tabular-nums"
                         title={`正在挑戰 ${inProgress.title}`}
                     >
                         <span>🎯</span>
                         <span>{inProgress.level}M</span>
-                        <span className="text-[10px] font-bold opacity-80">{Math.round(inProgress.bucketPct)}%</span>
+                        <span className="text-xs font-bold opacity-85">{Math.round(inProgress.bucketPct)}%</span>
                     </div>
                 </div>
 
@@ -290,9 +302,9 @@ export const MilestonePanel = ({
                         <div>
                             <div className="flex items-center gap-2">
                                 <span className="font-black text-base text-stone-800">{inProgress.title}</span>
-                                <span className="text-[11px] font-bold text-stone-400 tabular-nums">({safeNum(inProgress.target / 10000)}萬)</span>
+                                <span className="text-xs font-bold text-stone-400 tabular-nums">({safeNum(inProgress.target / 10000)}萬)</span>
                             </div>
-                            <p className="text-[11px] text-stone-500 font-bold mt-0.5 tabular-nums">
+                            <p className="text-xs text-stone-600 font-bold mt-1 tabular-nums">
                                 本桶已累積 <b className="text-amber-600">${fmt(Math.round(inProgress.progressInBucket))}</b>
                                 {' '}· 還差 <b className="text-rose-500">${fmt(Math.round(inProgress.remaining))}</b>
                             </p>
@@ -323,15 +335,23 @@ export const MilestonePanel = ({
 
                     {/* 時間基準進度對決提示 */}
                     {inProgress.paceStatus && (
-                        <div className={`px-3 py-2 rounded-lg text-xs font-bold flex items-start gap-2 ${
+                        <div className={`px-3 py-2.5 rounded-lg text-sm font-bold flex items-start gap-2 ${
                             inProgress.paceStatus.type === 'ahead'
                                 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/70'
                                 : inProgress.paceStatus.type === 'behind'
                                     ? 'bg-amber-50 text-amber-700 border border-amber-200/70'
-                                    : 'bg-sky-50 text-sky-700 border border-sky-200/70'
+                                    : inProgress.paceStatus.type === 'overtime'
+                                        ? 'bg-stone-50 text-stone-600 border border-stone-200/80'
+                                        : 'bg-sky-50 text-sky-700 border border-sky-200/70'
                         }`}>
                             <span className="shrink-0">
-                                {inProgress.paceStatus.type === 'ahead' ? '⚡' : inProgress.paceStatus.type === 'behind' ? '🧭' : '✨'}
+                                {inProgress.paceStatus.type === 'ahead'
+                                    ? '⚡'
+                                    : inProgress.paceStatus.type === 'behind'
+                                        ? '🧭'
+                                        : inProgress.paceStatus.type === 'overtime'
+                                            ? '🏃'
+                                            : '✨'}
                             </span>
                             <span className="leading-relaxed">
                                 {inProgress.paceStatus.type === 'ahead' && (
@@ -345,6 +365,11 @@ export const MilestonePanel = ({
                                         按上次節奏今天應在 {Math.round(inProgress.paceStatus.expectedPct)}%（約差 ${fmt(Math.round(Math.max(0, inProgress.paceStatus.expectedAmt - inProgress.progressInBucket)))}），加油追上！
                                     </>
                                 )}
+                                {inProgress.paceStatus.type === 'overtime' && (
+                                    <>
+                                        已超過上次 {inProgress.paceStatus.benchmarkDays} 天紀錄（目前第 {inProgress.paceStatus.elapsedDays} 天），穩定推進{inProgress.title}！
+                                    </>
+                                )}
                                 {inProgress.paceStatus.type === 'ontrack' && (
                                     <>與上次達成節奏完美同步（目前 {Math.round(inProgress.bucketPct)}%）！</>
                                 )}
@@ -354,32 +379,32 @@ export const MilestonePanel = ({
 
                     {/* 三欄戰情指標：已進行天數 / 預計達標日 / 破紀錄門檻 */}
                     <div className="grid grid-cols-3 gap-2 pt-1 text-center tabular-nums">
-                        <div className="bg-white/90 border border-stone-100 rounded-lg p-2">
-                            <p className="text-[10px] text-stone-400 font-bold">本桶已過</p>
-                            <p className="text-xs font-black text-stone-700 mt-0.5">
+                        <div className="bg-white/90 border border-stone-100 rounded-xl p-2.5">
+                            <p className="text-xs text-stone-500 font-bold">本桶已過</p>
+                            <p className="text-sm sm:text-base font-black text-stone-800 mt-1">
                                 {inProgress.elapsedDays !== null ? `${inProgress.elapsedDays} 天` : '累積中'}
                             </p>
                         </div>
-                        <div className="bg-white/90 border border-stone-100 rounded-lg p-2">
-                            <p className="text-[10px] text-stone-400 font-bold">
+                        <div className="bg-white/90 border border-stone-100 rounded-xl p-2.5">
+                            <p className="text-xs text-stone-500 font-bold">
                                 {inProgress.eta?.source === 'actual' ? '實績預估' : '複利預估'}
                             </p>
-                            <p className="text-xs font-black text-rose-600 mt-0.5">
+                            <p className="text-sm sm:text-base font-black text-rose-600 mt-1">
                                 {inProgress.eta ? inProgress.eta.estDate.slice(0, 7).replace('-', '/') : '計算中'}
                             </p>
                             {inProgress.eta?.vsBenchmark !== null && inProgress.eta?.vsBenchmark !== undefined && (
-                                <p className={`text-[9px] font-bold mt-0.5 ${inProgress.eta.vsBenchmark <= 0 ? 'text-emerald-600' : 'text-stone-400'}`}>
+                                <p className={`text-xs font-bold mt-0.5 ${inProgress.eta.vsBenchmark <= 0 ? 'text-emerald-600' : 'text-stone-500'}`}>
                                     {inProgress.eta.vsBenchmark <= 0 ? `有望快 ${Math.abs(inProgress.eta.vsBenchmark)} 天` : `約再 ${inProgress.eta.daysLeft} 天`}
                                 </p>
                             )}
                         </div>
-                        <div className="bg-white/90 border border-stone-100 rounded-lg p-2">
-                            <p className="text-[10px] text-stone-400 font-bold">破上次紀錄</p>
-                            <p className="text-xs font-black text-amber-600 mt-0.5">
+                        <div className="bg-white/90 border border-stone-100 rounded-xl p-2.5">
+                            <p className="text-xs text-stone-500 font-bold">破上次紀錄</p>
+                            <p className="text-sm sm:text-base font-black text-amber-600 mt-1">
                                 {inProgress.benchmarkDays ? `< ${inProgress.benchmarkDays} 天` : '首桶挑戰'}
                             </p>
                             {inProgress.recordDeadline && inProgress.elapsedDays !== null && inProgress.elapsedDays <= inProgress.benchmarkDays && (
-                                <p className="text-[9px] text-stone-400 font-bold mt-0.5">
+                                <p className="text-xs text-stone-500 font-bold mt-0.5">
                                     {inProgress.recordDeadline.slice(0, 7).replace('-', '/')} 前
                                 </p>
                             )}

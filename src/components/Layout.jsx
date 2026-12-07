@@ -1,8 +1,16 @@
 import { Icon } from './Icon';
 
-export const NavBtn = ({icon, label, active, onClick}) => (
+export const NavBtn = ({icon, label, active, onClick, badge = 0}) => (
     <button onClick={onClick} className={`flex flex-col items-center justify-center w-full gap-1 ${active?'text-rose-600 scale-105':'text-stone-400 hover:text-stone-600'}`}>
-        {icon}<span className="text-xs font-bold">{label}</span>
+        <span className="relative inline-flex">
+            {icon}
+            {badge > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-black leading-[18px] text-center shadow-sm ring-2 ring-white tabular-nums">
+                    {badge > 99 ? '99+' : badge}
+                </span>
+            )}
+        </span>
+        <span className="text-xs font-bold">{label}</span>
     </button>
 );
 

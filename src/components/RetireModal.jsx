@@ -66,24 +66,24 @@ export const RetireModal = ({
 
                 <div className="p-5 overflow-y-auto min-h-0 space-y-4 no-scrollbar">
                     {/* 即時 What-If 試算預覽卡 */}
-                    <div className="bg-stone-800 text-white rounded-xl p-4 space-y-2.5 shadow-md">
+                    <div className="bg-stone-800 text-white rounded-xl p-4 space-y-3 shadow-md">
                         <div className="flex items-baseline justify-between gap-2">
                             <div>
-                                <p className="text-[10px] text-stone-400 font-bold">預估退休目標（含通膨）</p>
-                                <p className="text-2xl font-black tabular-nums text-amber-300">
+                                <p className="text-xs text-stone-300 font-bold">預估退休目標（含通膨）</p>
+                                <p className="text-2xl font-black tabular-nums text-amber-300 mt-0.5">
                                     ${safeNum(Math.round(livePlan.target / 10000))} 萬
                                 </p>
                             </div>
                             <div className="text-right tabular-nums">
-                                <p className="text-[10px] text-stone-400 font-bold">目前進度</p>
-                                <p className="text-lg font-black text-white">{livePlan.pct.toFixed(1)}%</p>
+                                <p className="text-xs text-stone-300 font-bold">目前進度</p>
+                                <p className="text-xl font-black text-white mt-0.5">{livePlan.pct.toFixed(1)}%</p>
                             </div>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-2 pt-2 border-t border-white/10 text-[11px] tabular-nums">
-                            <div className="bg-white/10 rounded-lg p-2">
-                                <p className="text-stone-400 text-[10px]">預估達標年齡</p>
-                                <p className="font-black text-emerald-300 mt-0.5">
+                        <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-white/10 text-xs tabular-nums">
+                            <div className="bg-white/10 rounded-lg p-2.5">
+                                <p className="text-stone-300 text-xs">預估達標年齡</p>
+                                <p className="font-black text-sm text-emerald-300 mt-1">
                                     {livePlan.sim.status === 'achieved'
                                         ? '🎉 已達標！'
                                         : livePlan.estRetireAge !== null
@@ -91,9 +91,9 @@ export const RetireModal = ({
                                             : '需提高儲蓄力'}
                                 </p>
                             </div>
-                            <div className="bg-white/10 rounded-lg p-2">
-                                <p className="text-stone-400 text-[10px]">Coast FIRE 門檻</p>
-                                <p className="font-black text-sky-300 mt-0.5">
+                            <div className="bg-white/10 rounded-lg p-2.5">
+                                <p className="text-stone-300 text-xs">Coast FIRE 門檻</p>
+                                <p className="font-black text-sm text-sky-300 mt-1">
                                     ${safeNum(Math.round(livePlan.coastFireTarget / 10000))} 萬
                                     {livePlan.isCoastAchieved && ' ✓'}
                                 </p>
@@ -101,7 +101,7 @@ export const RetireModal = ({
                         </div>
 
                         {livePlan.yearsSavedWith5k !== null && livePlan.yearsSavedWith5k > 0 && (
-                            <p className="text-[11px] text-amber-200 bg-amber-500/15 border border-amber-400/20 px-2.5 py-1.5 rounded-lg font-bold">
+                            <p className="text-xs text-amber-200 bg-amber-500/15 border border-amber-400/20 px-3 py-2 rounded-lg font-bold leading-relaxed">
                                 💡 What-If：若每月再多存投 $5,000，可再提早 {livePlan.yearsSavedWith5k} 年退休！
                             </p>
                         )}
